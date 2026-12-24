@@ -1,0 +1,118 @@
+// Tests of the whole application. `silk test` runs them.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.system { SystemAllocator }
+import std.text
+import laravel {
+  Application, Config, Env, Error, Response, TestClient, bootWith, connection, createToken,
+}
+import app { journal }
+import database { seed }
+test import std.testing { expectEqual, expectFalse, expectStrEqual, expectTrue }
+
+/// The application with an empty database in memory, filled with the example data.
+fn start(sync: SyncAllocRef) -> Result<Application, Error> {
+  var a = sync.asAllocRef()
+  var env = Env.new(a)
+  _ = try env.parse("APP_KEY=0123456789abcdef0123456789abcdef\nDB_DATABASE=:memory:\n")
+  var app = journal()
+  var running = try bootWith(sync, &app, ".", try Config.fromEnv(a, &env))
+  {
+    var ctx = try running.context(1735689600)
+    var db = try connection(&ctx)
+    var guard = db.get().lock()
+    _ = try seed(a, guard.getMut())
+    _ = try guard.getMut().exec("INSERT INTO users (id, name, email, created_at, updated_at) VALUES (2, 'Bo', 'bo@example.com', '', '')")
+  }
+  return .Ok(running)
+}
+
+fn signIn(app: &Application, c: &mut TestClient, user: i64) -> Result<bool, Error> {
+  var a = app.syncAlloc.asAllocRef()
+  var value = ByteBuf.new(a)
+  _ = value.pushStr("Bearer ")
+  {
+    var ctx = try app.context(1735689600)
+    var db = try connection(&ctx)
+    var guard = db.get().lock()
+    var token = try createToken(a, guard.getMut(), user, "test", "[]", 1735689600)
+    _ = value.pushStr(token.asStr())
+  }
+  return c.header("authorization", value.asStr())
+}
+
+fn has(res: &Response, wanted: str) -> bool {
+  return match text.findStr(res.body.asStr(), wanted, 0) { .Some(_) => true, .None => false }
+}
+
+test "the home page lists articles" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef())
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var page = try c.get("/")
+  expectEqual(page.status, 200)
+  expectTrue(has(&page, "<a href=\"/articles/notes-on-small-gardens\">Notes on small gardens</a>"))
+  var lost = try c.get("/articles/none")
+  expectEqual(lost.status, 404)
+}
+
+test "a visitor comments on an article" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef())
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var article = "/articles/notes-on-small-gardens"
+  var form = "/articles/notes-on-small-gardens/comments"
+  _ = try c.get(article)
+
+  var refused = try c.form(form, "author=&body=Lovely")
+  expectEqual(refused.status, 422)
+  expectTrue(has(&refused, "The author field is required."))
+  expectTrue(has(&refused, ">Lovely</textarea>"))
+
+  var sent = try c.form(form, "author=Bo&body=%3Cb%3ELovely%3C%2Fb%3E")
+  expectEqual(sent.status, 303)
+  expectStrEqual(match sent.header("location") { .Some(l) => l, .None => "" }, article)
+  var page = try c.get(article)
+  expectTrue(has(&page, "Thanks, your comment is up."))
+  expectTrue(has(&page, "<p>&lt;b&gt;Lovely&lt;/b&gt;</p>"))
+}
+
+test "only the author changes an article" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef())
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var body = "{\"slug\":\"new-one\",\"title\":\"New one\",\"tag\":\"life\",\"body\":\"Text\"}"
+  var anonymous = try c.json("POST", "/api/articles", body)
+  expectEqual(anonymous.status, 401)
+
+  _ = try signIn(&app, &mut c, 1)
+  var made = try c.json("POST", "/api/articles", body)
+  expectEqual(made.status, 201)
+  expectTrue(has(&made, "\"author\":\"Ada Moreno\""))
+  _ = try signIn(&app, &mut c, 1)
+  var again = try c.json("POST", "/api/articles", body)
+  expectEqual(again.status, 422)
+  expectTrue(has(&again, "already been taken"))
+
+  _ = try signIn(&app, &mut c, 2)
+  var other = try c.json("DELETE", "/api/articles/4", "")
+  expectEqual(other.status, 403)
+  _ = try signIn(&app, &mut c, 1)
+  var changed = try c.json("PUT", "/api/articles/4", "{\"slug\":\"new-one\",\"title\":\"Better\",\"tag\":\"life\",\"body\":\"Text\"}")
+  expectEqual(changed.status, 200)
+  expectTrue(has(&changed, "\"title\":\"Better\""))
+  _ = try signIn(&app, &mut c, 1)
+  var gone = try c.json("DELETE", "/api/articles/4", "")
+  expectEqual(gone.status, 204)
+  var after = try c.json("GET", "/api/articles/4", "")
+  expectEqual(after.status, 404)
+}
+
+test "the API searches articles" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef())
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var found = try c.json("GET", "/api/articles?q=herbs", "")
+  expectTrue(has(&found, "\"total\":1"))
+  expectFalse(has(&found, "tea-for-slow-afternoons"))
+}

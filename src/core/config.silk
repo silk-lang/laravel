@@ -1,0 +1,99 @@
+// Application configuration, read from the environment.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.text
+import core.env { Env }
+import core.error { Error }
+
+pub owned struct CorsConfig {
+  /// Paths that answer cross-origin requests, such as `api/*`.
+  pub paths: Vec<ByteBuf>,
+  pub allowAnyOrigin: bool,
+  /// Checked when `allowAnyOrigin` is false.
+  pub allowedOrigins: Vec<ByteBuf>,
+  pub allowAnyMethod: bool,
+  pub allowAnyHeader: bool,
+  pub maxAge: u64,
+  pub credentials: bool,
+}
+
+pub owned struct Config {
+  pub appName: ByteBuf,
+  pub appEnv: ByteBuf,
+  /// Shows the text of unexpected errors in responses. Never set it in production.
+  pub appDebug: bool,
+  pub appUrl: ByteBuf,
+  pub appKeyRaw: ByteBuf,
+  pub sessionCookie: ByteBuf,
+  pub sessionLifetimeSecs: u64,
+  pub cachePrefix: ByteBuf,
+  /// `:memory:` or a file. A relative path starts at the application directory.
+  pub dbPath: ByteBuf,
+  pub inertiaVersion: ByteBuf,
+  /// Proxies whose `X-Forwarded-*` headers count: addresses, IPv4 ranges or `*`.
+  pub trustedProxies: Vec<ByteBuf>,
+  pub cors: CorsConfig,
+}
+
+fn list(a: AllocRef, source: str) -> Result<Vec<ByteBuf>, Error> {
+  var out = Vec<ByteBuf>.new(a)
+  var at: usize = 0
+  while (at <= source.len) {
+    var end = match text.findByte(source, ',', at) { .Some(p) => p, .None => source.len }
+    var item = text.trimAscii(source[at..end])
+    at = end + 1
+    if (item.len == 0) continue
+    var copy = match ByteBuf.fromStr(a, item) { .Ok(b) => b, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    if let .Err(e) = out.push(copy) { return .Err(Error.fromAlloc(a, e)) }
+  }
+  return .Ok(out)
+}
+
+fn has(items: &Vec<ByteBuf>, wanted: str) -> bool {
+  var slice = items.asSlice()
+  for (var i: usize = 0; i < slice.len; i++) {
+    if (text.eq(slice[i].asStr(), wanted)) return true
+  }
+  return false
+}
+
+impl Config {
+  pub fn fromEnv(a: AllocRef, env: &Env) -> Result<Config, Error> {
+    var originList = try env.getOr(a, "CORS_ALLOWED_ORIGINS", "*")
+    var origins = try list(a, originList.asStr())
+    var paths = try env.getOr(a, "CORS_PATHS", "api/*")
+    var proxies = try env.getOr(a, "TRUSTED_PROXIES", "")
+    var cors = CorsConfig {
+      .paths = try list(a, paths.asStr()),
+      .allowAnyOrigin = has(&origins, "*"),
+      .allowedOrigins = origins,
+      .allowAnyMethod = true,
+      .allowAnyHeader = true,
+      .maxAge = try env.number("CORS_MAX_AGE", 0),
+      .credentials = try env.flag("CORS_CREDENTIALS", false),
+    }
+    var minutes = try env.number("SESSION_LIFETIME", 120)
+    if (minutes == 0 || minutes > 5256000) {
+      return .Err(Error.internal(a, "SESSION_LIFETIME must be between 1 minute and 10 years"))
+    }
+    return .Ok(Config {
+      .appName = try env.getOr(a, "APP_NAME", "Laravel"),
+      .appEnv = try env.getOr(a, "APP_ENV", "production"),
+      .appDebug = try env.flag("APP_DEBUG", false),
+      .appUrl = try env.getOr(a, "APP_URL", "http://127.0.0.1:8000"),
+      .appKeyRaw = try env.getOr(a, "APP_KEY", ""),
+      .sessionCookie = try env.getOr(a, "SESSION_COOKIE", "laravel_session"),
+      .sessionLifetimeSecs = minutes * 60,
+      .cachePrefix = try env.getOr(a, "CACHE_PREFIX", "laravel:"),
+      .dbPath = try env.getOr(a, "DB_DATABASE", "database/database.sqlite"),
+      .inertiaVersion = try env.getOr(a, "INERTIA_VERSION", ""),
+      .trustedProxies = try list(a, proxies.asStr()),
+      .cors = cors,
+    })
+  }
+
+  pub fn isProduction(self: &Self) -> bool {
+    return text.eqIgnoreAsciiCase(self.appEnv.asStr(), "production")
+  }
+}

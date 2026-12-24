@@ -1,0 +1,254 @@
+// Encrypted cookies middleware matching upstream laravel-rust-framework/crates/http/src/cookie/mod.rs.
+// Each encrypted value is prefixed with `hex(HMAC-SHA1(decoded_32B_key, cookie_name || "v2")) || "|"`.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.crypto.digest { equal }
+import std.mem.allocator { AllocRef, SyncAllocRef, createInit, destroy }
+import std.text
+import std.uri.percent
+import core.context { Context }
+import core.crypt { Encrypter, hmacSha1Hex }
+import core.error { AppError, Error }
+import core.str { StrPair }
+import http.pipeline { MiddlewareEntry, Next }
+import http.request { Request }
+import http.response { Response }
+
+const PREFIX_LEN: usize = 41 // 40 lowercase hex chars + "|"
+fn oom(a: AllocRef) -> Error {
+  return Error.fromKind(a, AppError.OutOfMemory, "out of memory")
+}
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+fn computeCookiePrefix(key: &[u8], name: str, out: &mut [41]u8) {
+  var parts: [2]&[u8] = { name, "v2" }
+  var hex40: [40]u8 = {}
+  hmacSha1Hex(key, parts[..], &mut hex40)
+  for (var i: usize = 0; i < 40; i++) {
+    (*out)[i] = hex40[i]
+  }
+  (*out)[40] = '|'
+}
+
+/// Encrypts a cookie value bound to `name` using the Laravel v2 HMAC-SHA1 prefix.
+pub fn encryptCookieValue(a: AllocRef, enc: &Encrypter, name: str, value: str) -> Result<ByteBuf, Error> {
+  var pfx: [41]u8 = {}
+  computeCookiePrefix(enc.key(), name, &mut pfx)
+  var plain = match ByteBuf.withCapacity(a, PREFIX_LEN + value.len) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  match plain.pushBytes(pfx[..]) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  match plain.pushStr(value) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  return enc.encryptString(a, plain.asStr())
+}
+
+/// Decrypts a cookie value and verifies its `name` binding via constant-time comparison.
+/// Returns `.None` if decoding, decryption, MAC verification, or name binding fails.
+pub fn decryptCookieValue(a: AllocRef, enc: &Encrypter, name: str, value: str) -> Option<ByteBuf> {
+  var decodedOwned = ByteBuf.new(a)
+  var raw: str = value
+  match text.findByte(value, '%', 0) {
+    .Some(_) => {
+      match percent.decode(a, value) {
+        .Ok(b) => {
+          decodedOwned = b
+          raw = decodedOwned.asStr()
+        },
+        .Err(_) => { return .None },
+      }
+    },
+    .None => {},
+  }
+  var plain = match enc.decryptBytes(a, raw) {
+    .Ok(b) => b,
+    .Err(_) => { return .None },
+  }
+  var bytes = plain.asBytes()
+  if (bytes.len < PREFIX_LEN) {
+    return .None
+  }
+  var expected: [41]u8 = {}
+  computeCookiePrefix(enc.key(), name, &mut expected)
+  if (!equal(bytes[..PREFIX_LEN], expected[..])) {
+    return .None
+  }
+  return match ByteBuf.fromSlice(a, bytes[PREFIX_LEN..]) {
+    .Ok(out) => .Some(out),
+    .Err(_) => .None,
+  }
+}
+
+pub owned struct EncryptCookiesState {
+  pub except: Vec<ByteBuf>,
+}
+
+unsafe impl Send for EncryptCookiesState {}
+unsafe impl Sync for EncryptCookiesState {}
+
+impl EncryptCookiesState {
+  pub fn encrypts(self: &Self, name: str) -> bool {
+    var items = self.except.asSlice()
+    for (var i: usize = 0; i < items.len; i++) {
+      if (text.eq(items[i].asStr(), name)) {
+        return false
+      }
+    }
+    return true
+  }
+}
+
+fn shouldEncrypt(ctxPtr: *const void, name: str) -> bool {
+  if (ctxPtr == nullptr) {
+    return true
+  }
+  var state = unsafe { &*(@cast<*const EncryptCookiesState>(ctxPtr)) }
+  return state.encrypts(name)
+}
+
+fn rebuildCookieHeader(a: AllocRef, cookies: &[StrPair]) -> Result<ByteBuf, Error> {
+  var out = ByteBuf.new(a)
+  for (var i: usize = 0; i < cookies.len; i++) {
+    if (i > 0) {
+      match out.pushStr("; ") {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+      }
+    }
+    match out.pushBytes(cookies[i].key.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    match out.push('=') {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    match out.pushBytes(cookies[i].val.asBytes()) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+  }
+  return .Ok(out)
+}
+
+fn encryptCookiesCall(
+  ctxPtr: *const void,
+  req: &mut Request,
+  next: &mut Next,
+  ctx: &Context,
+) -> Result<Response, Error> {
+  var a = req.alloc
+  var enc = ctx.encrypter()
+
+  // Decrypt inbound cookies, dropping any that fail decryption or name verification.
+  var hadCookieHeader = req.hasHeader("cookie") || req.cookies.len() > 0
+  if (req.cookies.len() > 0) {
+    var kept = Vec<StrPair>.new(a)
+    var src = req.cookies.asSlice()
+    for (var i: usize = 0; i < src.len; i++) {
+      var name = src[i].key.asStr()
+      var val = src[i].val.asStr()
+      if (!shouldEncrypt(ctxPtr, name)) {
+        var pair = match StrPair.new(a, name, val) {
+          .Ok(p) => p,
+          .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+        }
+        match kept.push(pair) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+        }
+      } else {
+        match decryptCookieValue(a, enc, name, val) {
+          .Some(plain) => {
+            var k = try copyBuf(a, name)
+            var pair: StrPair = { .key = k, .val = plain }
+            match kept.push(pair) {
+              .Ok(_) => {},
+              .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+            }
+          },
+          .None => {},
+        }
+      }
+    }
+    req.cookies = kept
+  }
+  if (hadCookieHeader) {
+    if (req.cookies.len() == 0) {
+      req.removeHeader("cookie")
+    } else {
+      var rebuilt = try rebuildCookieHeader(a, req.cookies.asSlice())
+      _ = try req.setHeader("cookie", rebuilt.asStr())
+    }
+  }
+
+  var res = try next.run(req)
+
+  // Encrypt outgoing response cookies (including cookies attached on error responses).
+  var cookies = res.cookiesToSet.asMutSlice()
+  for (var i: usize = 0; i < cookies.len; i++) {
+    var cname = cookies[i].name.asStr()
+    if (shouldEncrypt(ctxPtr, cname)) {
+      var encrypted = try encryptCookieValue(a, enc, cname, cookies[i].value.asStr())
+      cookies[i].value = encrypted
+    }
+  }
+
+  return .Ok(res)
+}
+
+pub fn dropEncryptCookiesCtx(ptr: *void, a: AllocRef) {
+  if (ptr != nullptr) {
+    var alloc = a
+    unsafe {
+      destroy<EncryptCookiesState>(&mut alloc, @cast<*EncryptCookiesState>(ptr))
+    }
+  }
+}
+
+/// Default `EncryptCookies` middleware encrypting all cookies (including `XSRF-TOKEN`),
+/// the way Laravel does.
+pub fn encryptCookiesMiddleware() -> MiddlewareEntry {
+  return MiddlewareEntry {
+    .name = "EncryptCookies",
+    .ctx = nullptr,
+    .call = encryptCookiesCall,
+  }
+}
+
+/// `EncryptCookies` middleware excluding cookies named in `except`.
+/// Caller owns the allocated `entry.ctx` and may release it with `dropEncryptCookiesCtx`.
+pub fn encryptCookiesMiddlewareExcept(sync: SyncAllocRef, except: &[str]) -> Result<MiddlewareEntry, Error> {
+  var a = sync.asAllocRef()
+  var list = Vec<ByteBuf>.new(a)
+  for (var i: usize = 0; i < except.len; i++) {
+    var b = try copyBuf(a, except[i])
+    match list.push(b) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+  }
+  var state = EncryptCookiesState { .except = list }
+  var alloc = a
+  var ptr = match createInit<EncryptCookiesState>(&mut alloc, state) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(oom(a)) },
+  }
+  return .Ok(MiddlewareEntry {
+    .name = "EncryptCookies",
+    .ctx = @cast<*const void>(ptr),
+    .call = encryptCookiesCall,
+  })
+}

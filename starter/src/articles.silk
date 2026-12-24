@@ -1,0 +1,58 @@
+// Article queries that the pages and the API share.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import laravel { Connection, Error, QueryBuilder, Row, SortDir }
+
+/// Articles with the name of their author, newest first.
+pub fn list(a: AllocRef) -> Result<QueryBuilder, Error> {
+  var q = try QueryBuilder.table(a, "articles")
+  _ = try q.innerJoin("users", "articles.user_id", "users.id")
+  _ = try q.selectAs("articles.id", "id")
+  _ = try q.selectAs("articles.slug", "slug")
+  _ = try q.selectAs("articles.title", "title")
+  _ = try q.selectAs("articles.tag", "tag")
+  _ = try q.selectAs("articles.body", "body")
+  _ = try q.selectAs("users.name", "author")
+  _ = try q.selectAs("articles.created_at", "created_at")
+  _ = try q.selectAs("articles.updated_at", "updated_at")
+  _ = try q.orderBy("articles.id", SortDir.Desc)
+  return .Ok(q)
+}
+
+pub fn bySlug(a: AllocRef, conn: &mut Connection, slug: str) -> Result<Row, Error> {
+  var q = try list(a)
+  _ = try q.whereEqStr("articles.slug", slug)
+  return match try q.first(a, conn) {
+    .Some(row) => .Ok(row),
+    .None => .Err(Error.notFound(a, "Article not found.")),
+  }
+}
+
+pub fn byId(a: AllocRef, conn: &mut Connection, id: i64) -> Result<Row, Error> {
+  var q = try list(a)
+  _ = try q.whereEqI64("articles.id", id)
+  return match try q.first(a, conn) {
+    .Some(row) => .Ok(row),
+    .None => .Err(Error.notFound(a, "Article not found.")),
+  }
+}
+
+/// Whether another article than `except` already uses `slug`.
+pub fn slugTaken(a: AllocRef, conn: &mut Connection, slug: str, except: i64) -> Result<bool, Error> {
+  var q = try QueryBuilder.table(a, "articles")
+  _ = try q.whereEqStr("slug", slug)
+  return match try q.first(a, conn) {
+    .Some(row) => .Ok(match row.getI64("id") { .Some(id) => id != except, .None => true }),
+    .None => .Ok(false),
+  }
+}
+
+/// The comments of an article, oldest first.
+pub fn comments(a: AllocRef, conn: &mut Connection, articleId: i64) -> Result<Vec<Row>, Error> {
+  var q = try QueryBuilder.table(a, "comments")
+  var columns: [3]str = { "author", "body", "created_at" }
+  _ = try q.select(columns[..])
+  _ = try q.whereEqI64("article_id", articleId)
+  _ = try q.orderBy("id", SortDir.Asc)
+  return q.get(a, conn)
+}

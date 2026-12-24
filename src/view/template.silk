@@ -1,0 +1,2887 @@
+// MiniJinja-subset template engine: lexer -> recursive-descent AST -> evaluator (`view.template`).
+// Stores compiled ASTs in an index-based arena behind `RwLock<StrMap<CompiledTemplate>>` (Send + Sync).
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.sync.locks { RwLock }
+import std.fs.basic as fs_basic
+import std.text as text
+import std.time.civil { Date, parseDate, parseRfc3339 }
+import std.schema.json { JsonBufWriter, bufWriteEscapedStr }
+import core.error { AppError, Error }
+import core.html as html
+import core.str { StrMap }
+import core.json { JDoc, JKind, JNONE }
+
+pub const AST_NONE: u32 = 0xFFFFFFFF
+
+const MONTH_FULL: [12]str = {
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+}
+const MONTH_ABBR: [12]str = {
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+}
+
+// --- Error / Buffer Helpers ---
+fn tplErr(a: AllocRef, msg: str) -> Error {
+  return Error.fromKind(a, .Template, msg)
+}
+
+fn tplErrLine(a: AllocRef, msg: str, line: usize) -> Error {
+  var buf = ByteBuf.new(a)
+  _ = buf.pushStr(msg)
+  _ = buf.pushStr(" (line ")
+  _ = buf.pushU64(@cast<u64>(line))
+  _ = buf.push(')')
+  return Error.fromKind(a, .Template, buf.asStr())
+}
+
+fn oomErr(a: AllocRef) -> Error {
+  return Error.fromKind(a, .OutOfMemory, "Out of memory")
+}
+
+fn bufPush(a: AllocRef, buf: &mut ByteBuf, b: u8) -> Result<bool, Error> {
+  return match buf.push(b) {
+    .Ok(_) => .Ok(true),
+    .Err(_) => .Err(oomErr(a)),
+  }
+}
+
+fn bufPushStr(a: AllocRef, buf: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  return match buf.pushStr(s) {
+    .Ok(_) => .Ok(true),
+    .Err(_) => .Err(oomErr(a)),
+  }
+}
+
+fn bufPushI64(a: AllocRef, buf: &mut ByteBuf, v: i64) -> Result<bool, Error> {
+  return match buf.pushI64(v) {
+    .Ok(_) => .Ok(true),
+    .Err(_) => .Err(oomErr(a)),
+  }
+}
+
+fn bufPushU64(a: AllocRef, buf: &mut ByteBuf, v: u64) -> Result<bool, Error> {
+  return match buf.pushU64(v) {
+    .Ok(_) => .Ok(true),
+    .Err(_) => .Err(oomErr(a)),
+  }
+}
+
+fn pushPoolStr(a: AllocRef, pool: &mut ByteBuf, s: str) -> Result<usize, Error> {
+  var start = pool.len()
+  try bufPushStr(a, pool, s)
+  return .Ok(start)
+}
+
+fn isAsciiSpace(c: u8) -> bool {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+fn isDigit(c: u8) -> bool {
+  return c >= '0' && c <= '9'
+}
+
+fn isIdentStart(c: u8) -> bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn isIdentCont(c: u8) -> bool {
+  return isIdentStart(c) || isDigit(c)
+}
+
+fn asciiUpperByte(c: u8) -> u8 {
+  if (c >= 'a' && c <= 'z') {
+    return @cast<u8>(c - 32)
+  }
+  return c
+}
+
+fn asciiLowerByte(c: u8) -> u8 {
+  if (c >= 'A' && c <= 'Z') {
+    return @cast<u8>(c + 32)
+  }
+  return c
+}
+
+fn hexLower(n: u8) -> u8 {
+  if (n < 10) {
+    return @cast<u8>('0' + n)
+  }
+  return @cast<u8>('a' + (n - 10))
+}
+
+fn hexUpper(n: u8) -> u8 {
+  if (n < 10) {
+    return @cast<u8>('0' + n)
+  }
+  return @cast<u8>('A' + (n - 10))
+}
+
+// --- Lexer Tokens ---
+enum TokKind : u8 {
+  Text,
+  VarStart,
+  VarEnd,
+  BlockStart,
+  BlockEnd,
+  Ident,
+  StrLit,
+  IntLit,
+  FloatLit,
+  EqEq,
+  NotEq,
+  Lt,
+  Le,
+  Gt,
+  Ge,
+  Tilde,
+  Plus,
+  Minus,
+  Star,
+  Slash,
+  SlashSlash,
+  Percent,
+  Pipe,
+  Dot,
+  Comma,
+  Colon,
+  Eq,
+  LParen,
+  RParen,
+  LBracket,
+  RBracket,
+  Eof,
+}
+
+struct Token {
+  kind: TokKind,
+  start: usize,
+  len: usize,
+  ival: i64,
+  fval: f64,
+  line: usize,
+  trimPrev: bool,
+  trimNext: bool,
+}
+
+fn makeTok(kind: TokKind, start: usize, len: usize, line: usize) -> Token {
+  return Token {
+    .kind = kind,
+    .start = start,
+    .len = len,
+    .ival = 0,
+    .fval = 0.0,
+    .line = line,
+    .trimPrev = false,
+    .trimNext = false,
+  }
+}
+
+fn trimTrailingWsInPool(pool: &mut ByteBuf, start: usize, len: usize) -> usize {
+  var end = start + len
+  var bytes = pool.asBytes()
+  while (end > start && isAsciiSpace(bytes[end - 1])) {
+    end = end - 1
+  }
+  return end - start
+}
+
+fn trimLeadingWsSpan(pool: &ByteBuf, start: usize, len: usize, outStart: &mut usize, outLen: &mut usize) {
+  var s = start
+  var end = start + len
+  var bytes = pool.asBytes()
+  while (s < end && isAsciiSpace(bytes[s])) {
+    s = s + 1
+  }
+  *outStart = s
+  *outLen = end - s
+}
+
+fn countLines(s: str) -> usize {
+  var n: usize = 0
+  var i: usize = 0
+  while (i < s.len) {
+    if (s[i] == '\n') {
+      n = n + 1
+    }
+    i = i + 1
+  }
+  return n
+}
+
+fn parseFloatSlice(s: str) -> f64 {
+  var neg = false
+  var i: usize = 0
+  if (i < s.len && s[i] == '-') {
+    neg = true
+    i = i + 1
+  }
+  var intPart: f64 = 0.0
+  while (i < s.len && isDigit(s[i])) {
+    intPart = intPart * 10.0 + @cast<f64>(s[i] - '0')
+    i = i + 1
+  }
+  var frac: f64 = 0.0
+  var scale: f64 = 1.0
+  if (i < s.len && s[i] == '.') {
+    i = i + 1
+    while (i < s.len && isDigit(s[i])) {
+      frac = frac * 10.0 + @cast<f64>(s[i] - '0')
+      scale = scale * 10.0
+      i = i + 1
+    }
+  }
+  var val = intPart + frac / scale
+  return neg ? -val : val
+}
+
+fn lexTemplate(
+  a: AllocRef,
+  srcRaw: str,
+  pool: &mut ByteBuf,
+  tokens: &mut Vec<Token>,
+) -> Result<bool, Error> {
+  // MiniJinja strips a single trailing newline at EOF by default (`keep_trailing_newline = false`).
+  var src = srcRaw
+  if (src.len >= 2 && src[src.len - 2] == '\r' && src[src.len - 1] == '\n') {
+    src = src[..src.len - 2]
+  } else if (src.len >= 1 && src[src.len - 1] == '\n') {
+    src = src[..src.len - 1]
+  }
+
+  var pos: usize = 0
+  var line: usize = 1
+  var textStart: usize = 0
+  var trimNextText = false
+  var inTag: u8 = 0 // 0=text, 1=var ({{), 2=block ({%)
+  while (pos < src.len) {
+    if (inTag == 0) {
+      if (pos + 1 < src.len && src[pos] == '{' && (src[pos + 1] == '{' || src[pos + 1] == '%' || src[pos + 1] == '#')) {
+        var openKind = src[pos + 1]
+        var trimPrev = false
+        var advance: usize = 2
+        if (pos + 2 < src.len && src[pos + 2] == '-') {
+          trimPrev = true
+          advance = 3
+        }
+
+        // Emit preceding literal text.
+        if (pos > textStart) {
+          var slice = src[textStart..pos]
+          var pStart = try pushPoolStr(a, pool, slice)
+          var pLen = slice.len
+          if (trimNextText) {
+            var ns: usize = 0
+            var nl: usize = 0
+            trimLeadingWsSpan(pool, pStart, pLen, &mut ns, &mut nl)
+            pStart = ns
+            pLen = nl
+          }
+          if (trimPrev) {
+            pLen = trimTrailingWsInPool(pool, pStart, pLen)
+          }
+          if (pLen > 0) {
+            var t = makeTok(.Text, pStart, pLen, line)
+            match tokens.push(t) {
+              .Ok(_) => {},
+              .Err(_) => { return .Err(oomErr(a)) },
+            }
+          }
+          line = line + countLines(slice)
+        }
+        trimNextText = false
+
+        if (openKind == '#') {
+          pos = pos + advance
+          var foundClose = false
+          while (pos + 1 < src.len) {
+            if (src[pos] == '-' && src[pos + 1] == '#' && pos + 2 < src.len && src[pos + 2] == '}') {
+              trimNextText = true
+              pos = pos + 3
+              foundClose = true
+              break
+            }
+            if (src[pos] == '#' && src[pos + 1] == '}') {
+              pos = pos + 2
+              foundClose = true
+              break
+            }
+            if (src[pos] == '\n') {
+              line = line + 1
+            }
+            pos = pos + 1
+          }
+          if (!foundClose) {
+            return .Err(tplErrLine(a, "Unclosed comment tag", line))
+          }
+          textStart = pos
+          continue
+        }
+
+        var tok = makeTok(openKind == '{' ? .VarStart : .BlockStart, 0, 0, line)
+        tok.trimPrev = trimPrev
+        match tokens.push(tok) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(oomErr(a)) },
+        }
+        inTag = openKind == '{' ? 1 : 2
+        pos = pos + advance
+        continue
+      }
+      pos = pos + 1
+      continue
+    }
+
+    // Inside {{ ... }} or {% ... %}.
+    var c = src[pos]
+    if (isAsciiSpace(c)) {
+      if (c == '\n') {
+        line = line + 1
+      }
+      pos = pos + 1
+      continue
+    }
+
+    // Check closing delimiters (with optional leading `-`).
+    if (c == '-' && pos + 2 < src.len) {
+      if (inTag == 1 && src[pos + 1] == '}' && src[pos + 2] == '}') {
+        var tk = makeTok(.VarEnd, 0, 0, line)
+        tk.trimNext = true
+        match tokens.push(tk) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(oomErr(a)) },
+        }
+        trimNextText = true
+        inTag = 0
+        pos = pos + 3
+        textStart = pos
+        continue
+      }
+      if (inTag == 2 && src[pos + 1] == '%' && src[pos + 2] == '}') {
+        var tk = makeTok(.BlockEnd, 0, 0, line)
+        tk.trimNext = true
+        match tokens.push(tk) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(oomErr(a)) },
+        }
+        trimNextText = true
+        inTag = 0
+        pos = pos + 3
+        textStart = pos
+        continue
+      }
+    }
+    if (inTag == 1 && c == '}' && pos + 1 < src.len && src[pos + 1] == '}') {
+      match tokens.push(makeTok(.VarEnd, 0, 0, line)) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oomErr(a)) },
+      }
+      inTag = 0
+      pos = pos + 2
+      textStart = pos
+      continue
+    }
+    if (inTag == 2 && c == '%' && pos + 1 < src.len && src[pos + 1] == '}') {
+      match tokens.push(makeTok(.BlockEnd, 0, 0, line)) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oomErr(a)) },
+      }
+      inTag = 0
+      pos = pos + 2
+      textStart = pos
+      continue
+    }
+
+    // String literal.
+    if (c == '"' || c == '\'') {
+      var quote = c
+      pos = pos + 1
+      var sStart = pool.len()
+      var closed = false
+      while (pos < src.len) {
+        var ch = src[pos]
+        if (ch == quote) {
+          pos = pos + 1
+          closed = true
+          break
+        }
+        if (ch == '\\' && pos + 1 < src.len) {
+          pos = pos + 1
+          var esc = src[pos]
+          if (esc == 'n') {
+            try bufPush(a, pool, '\n')
+          } else if (esc == 'r') {
+            try bufPush(a, pool, '\r')
+          } else if (esc == 't') {
+            try bufPush(a, pool, '\t')
+          } else if (esc == '0') {
+            try bufPush(a, pool, 0)
+          } else {
+            try bufPush(a, pool, esc)
+          }
+          pos = pos + 1
+          continue
+        }
+        if (ch == '\n') {
+          line = line + 1
+        }
+        try bufPush(a, pool, ch)
+        pos = pos + 1
+      }
+      if (!closed) {
+        return .Err(tplErrLine(a, "Unterminated string literal", line))
+      }
+      var sLen = pool.len() - sStart
+      match tokens.push(makeTok(.StrLit, sStart, sLen, line)) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oomErr(a)) },
+      }
+      continue
+    }
+
+    // Numeric literal.
+    if (isDigit(c)) {
+      var nStart = pos
+      var isFloat = false
+      while (pos < src.len && isDigit(src[pos])) {
+        pos = pos + 1
+      }
+      if (pos + 1 < src.len && src[pos] == '.' && isDigit(src[pos + 1])) {
+        isFloat = true
+        pos = pos + 1
+        while (pos < src.len && isDigit(src[pos])) {
+          pos = pos + 1
+        }
+      }
+      var numSlice = src[nStart..pos]
+      var tk = makeTok(isFloat ? .FloatLit : .IntLit, 0, 0, line)
+      if (isFloat) {
+        tk.fval = parseFloatSlice(numSlice)
+      } else {
+        tk.ival = match text.parseI64(numSlice) {
+          .Some(v) => v,
+          .None => { return .Err(tplErrLine(a, "Invalid integer literal", line)) },
+        }
+      }
+      match tokens.push(tk) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oomErr(a)) },
+      }
+      continue
+    }
+
+    // Identifier / keyword.
+    if (isIdentStart(c)) {
+      var idStart = pos
+      while (pos < src.len && isIdentCont(src[pos])) {
+        pos = pos + 1
+      }
+      var idSlice = src[idStart..pos]
+      var pStart = try pushPoolStr(a, pool, idSlice)
+      match tokens.push(makeTok(.Ident, pStart, idSlice.len, line)) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oomErr(a)) },
+      }
+      continue
+    }
+
+    // Two-character operators.
+    if (pos + 1 < src.len) {
+      var c2 = src[pos + 1]
+      if (c == '=' && c2 == '=') {
+        match tokens.push(makeTok(.EqEq, 0, 0, line)) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(a)) } }
+        pos = pos + 2
+        continue
+      }
+      if (c == '!' && c2 == '=') {
+        match tokens.push(makeTok(.NotEq, 0, 0, line)) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(a)) } }
+        pos = pos + 2
+        continue
+      }
+      if (c == '<' && c2 == '=') {
+        match tokens.push(makeTok(.Le, 0, 0, line)) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(a)) } }
+        pos = pos + 2
+        continue
+      }
+      if (c == '>' && c2 == '=') {
+        match tokens.push(makeTok(.Ge, 0, 0, line)) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(a)) } }
+        pos = pos + 2
+        continue
+      }
+      if (c == '/' && c2 == '/') {
+        match tokens.push(makeTok(.SlashSlash, 0, 0, line)) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(a)) } }
+        pos = pos + 2
+        continue
+      }
+    }
+
+    // Single-character operators / punctuation.
+    var singleKind: Option<TokKind> = .None
+    if (c == '<') { singleKind = .Some(.Lt) }
+    else if (c == '>') { singleKind = .Some(.Gt) }
+    else if (c == '~') { singleKind = .Some(.Tilde) }
+    else if (c == '+') { singleKind = .Some(.Plus) }
+    else if (c == '-') { singleKind = .Some(.Minus) }
+    else if (c == '*') { singleKind = .Some(.Star) }
+    else if (c == '/') { singleKind = .Some(.Slash) }
+    else if (c == '%') { singleKind = .Some(.Percent) }
+    else if (c == '|') { singleKind = .Some(.Pipe) }
+    else if (c == '.') { singleKind = .Some(.Dot) }
+    else if (c == ',') { singleKind = .Some(.Comma) }
+    else if (c == ':') { singleKind = .Some(.Colon) }
+    else if (c == '=') { singleKind = .Some(.Eq) }
+    else if (c == '(') { singleKind = .Some(.LParen) }
+    else if (c == ')') { singleKind = .Some(.RParen) }
+    else if (c == '[') { singleKind = .Some(.LBracket) }
+    else if (c == ']') { singleKind = .Some(.RBracket) }
+    match singleKind {
+      .Some(k) => {
+        match tokens.push(makeTok(k, 0, 0, line)) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(a)) } }
+        pos = pos + 1
+        continue
+      },
+      .None => {
+        return .Err(tplErrLine(a, "Unexpected character in template expression", line))
+      },
+    }
+  }
+
+  if (inTag != 0) {
+    return .Err(tplErrLine(a, "Unclosed template tag", line))
+  }
+
+  if (pos > textStart) {
+    var slice = src[textStart..pos]
+    var pStart = try pushPoolStr(a, pool, slice)
+    var pLen = slice.len
+    if (trimNextText) {
+      var ns: usize = 0
+      var nl: usize = 0
+      trimLeadingWsSpan(pool, pStart, pLen, &mut ns, &mut nl)
+      pStart = ns
+      pLen = nl
+    }
+    if (pLen > 0) {
+      match tokens.push(makeTok(.Text, pStart, pLen, line)) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oomErr(a)) },
+      }
+    }
+  }
+
+  match tokens.push(makeTok(.Eof, 0, 0, line)) {
+    .Ok(_) => {},
+    .Err(_) => { return .Err(oomErr(a)) },
+  }
+  return .Ok(true)
+}
+
+// --- AST Representation (index-based arena) ---
+enum NodeKind : u8 {
+  Text,
+  Print,
+  If,
+  For,
+  Set,
+  LitNull,
+  LitBool,
+  LitInt,
+  LitFloat,
+  LitStr,
+  Ident,
+  Attr,
+  Index,
+  Call,
+  Filter,
+  Unary,
+  Binary,
+  List,
+  Arg,
+}
+
+enum OpKind : u8 {
+  None,
+  Not,
+  Neg,
+  Pos,
+  Or,
+  And,
+  Eq,
+  Ne,
+  Lt,
+  Le,
+  Gt,
+  Ge,
+  In,
+  NotIn,
+  Concat,
+  Add,
+  Sub,
+  Mul,
+  Div,
+  IntDiv,
+  Mod,
+  IsTest,
+  IsNotTest,
+}
+
+struct AstNode {
+  kind: NodeKind,
+  op: OpKind,
+  strStart: usize,
+  strLen: usize,
+  ival: i64,
+  fval: f64,
+  bval: bool,
+  a: u32,
+  b: u32,
+  c: u32,
+  next: u32,
+  line: usize,
+}
+
+fn newNode(kind: NodeKind, line: usize) -> AstNode {
+  return AstNode {
+    .kind = kind,
+    .op = .None,
+    .strStart = 0,
+    .strLen = 0,
+    .ival = 0,
+    .fval = 0.0,
+    .bval = false,
+    .a = AST_NONE,
+    .b = AST_NONE,
+    .c = AST_NONE,
+    .next = AST_NONE,
+    .line = line,
+  }
+}
+
+pub owned struct CompiledTemplate {
+  pool: ByteBuf,
+  nodes: Vec<AstNode>,
+  root: u32,
+}
+
+unsafe impl Send for CompiledTemplate {}
+unsafe impl Sync for CompiledTemplate {}
+
+// --- Recursive-Descent Parser ---
+struct Parser<'a> {
+  alloc: AllocRef,
+  tokens: &'a [Token],
+  pool: &'a ByteBuf,
+  nodes: &'a mut Vec<AstNode>,
+  pos: usize,
+}
+
+impl<'a> Parser<'a> {
+  fn peek(self: &Self) -> Token {
+    if (self.pos < self.tokens.len) {
+      return self.tokens[self.pos]
+    }
+    return self.tokens[self.tokens.len - 1]
+  }
+
+  fn peekAt(self: &Self, offset: usize) -> Token {
+    var idx = self.pos + offset
+    if (idx < self.tokens.len) {
+      return self.tokens[idx]
+    }
+    return self.tokens[self.tokens.len - 1]
+  }
+
+  fn advance(self: &mut Self) -> Token {
+    var t = self.peek()
+    if (self.pos < self.tokens.len) {
+      self.pos = self.pos + 1
+    }
+    return t
+  }
+
+  fn tokStr(self: &Self, t: Token) -> str {
+    var bytes = self.pool.asBytes()
+    return bytes[t.start..t.start + t.len]
+  }
+
+  fn isKeyword(self: &Self, t: Token, kw: str) -> bool {
+    if (t.kind != .Ident) {
+      return false
+    }
+    return text.eq(self.tokStr(t), kw)
+  }
+
+  fn addNode(self: &mut Self, node: AstNode) -> Result<u32, Error> {
+    var id = @cast<u32>(self.nodes.len())
+    match self.nodes.push(node) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(oomErr(self.alloc)) },
+    }
+    return .Ok(id)
+  }
+
+  fn expect(self: &mut Self, kind: TokKind, msg: str) -> Result<Token, Error> {
+    var t = self.peek()
+    if (t.kind != kind) {
+      return .Err(tplErrLine(self.alloc, msg, t.line))
+    }
+    return .Ok(self.advance())
+  }
+
+  fn expectIdent(self: &mut Self, msg: str) -> Result<Token, Error> {
+    var t = self.peek()
+    if (t.kind != .Ident) {
+      return .Err(tplErrLine(self.alloc, msg, t.line))
+    }
+    return .Ok(self.advance())
+  }
+
+  fn atBlockKeyword(self: &Self, k1: str, k2: str, k3: str) -> bool {
+    var t = self.peek()
+    if (t.kind != .BlockStart) {
+      return false
+    }
+    var kw = self.peekAt(1)
+    if (kw.kind != .Ident) {
+      return false
+    }
+    var s = self.tokStr(kw)
+    if (k1.len > 0 && text.eq(s, k1)) { return true }
+    if (k2.len > 0 && text.eq(s, k2)) { return true }
+    if (k3.len > 0 && text.eq(s, k3)) { return true }
+    return false
+  }
+
+  fn parseBlock(self: &mut Self, stop1: str, stop2: str, stop3: str) -> Result<u32, Error> {
+    var head: u32 = AST_NONE
+    var tail: u32 = AST_NONE
+
+    while (true) {
+      var t = self.peek()
+      if (t.kind == .Eof) {
+        break
+      }
+      if (self.atBlockKeyword(stop1, stop2, stop3)) {
+        break
+      }
+      var stmt = try self.parseStmt()
+      if (head == AST_NONE) {
+        head = stmt
+        tail = stmt
+      } else {
+        var tailNode = match self.nodes.getMut(@cast<usize>(tail)) {
+          .Some(n) => n,
+          .None => { return .Err(tplErrLine(self.alloc, "Internal parser error", t.line)) },
+        }
+        tailNode.next = stmt
+        tail = stmt
+      }
+    }
+    return .Ok(head)
+  }
+
+  fn parseStmt(self: &mut Self) -> Result<u32, Error> {
+    var t = self.peek()
+    if (t.kind == .Text) {
+      _ = self.advance()
+      var n = newNode(.Text, t.line)
+      n.strStart = t.start
+      n.strLen = t.len
+      return self.addNode(n)
+    }
+    if (t.kind == .VarStart) {
+      _ = self.advance()
+      var expr = try self.parseExpr()
+      _ = try self.expect(.VarEnd, "Expected '}}'")
+      var n = newNode(.Print, t.line)
+      n.a = expr
+      return self.addNode(n)
+    }
+    if (t.kind == .BlockStart) {
+      _ = self.advance()
+      var kwTok = try self.expectIdent("Expected tag keyword")
+      var kw = self.tokStr(kwTok)
+      if (text.eq(kw, "if")) {
+        return self.parseIfBody(kwTok.line)
+      }
+      if (text.eq(kw, "for")) {
+        return self.parseForBody(kwTok.line)
+      }
+      if (text.eq(kw, "set")) {
+        return self.parseSetBody(kwTok.line)
+      }
+      return .Err(tplErrLine(self.alloc, "Unknown block tag", kwTok.line))
+    }
+    return .Err(tplErrLine(self.alloc, "Unexpected token", t.line))
+  }
+
+  fn parseIfBody(self: &mut Self, line: usize) -> Result<u32, Error> {
+    var cond = try self.parseExpr()
+    _ = try self.expect(.BlockEnd, "Expected '%}' after if condition")
+    var thenHead = try self.parseBlock("elif", "else", "endif")
+    var elseHead: u32 = AST_NONE
+
+    if (self.atBlockKeyword("elif", "", "")) {
+      _ = self.advance() // {%
+      var elifTok = self.advance() // elif
+      elseHead = try self.parseIfBody(elifTok.line)
+    } else if (self.atBlockKeyword("else", "", "")) {
+      _ = self.advance() // {%
+      _ = self.advance() // else
+      _ = try self.expect(.BlockEnd, "Expected '%}' after else")
+      elseHead = try self.parseBlock("endif", "", "")
+      if (!self.atBlockKeyword("endif", "", "")) {
+        return .Err(tplErrLine(self.alloc, "Expected '{% endif %}'", line))
+      }
+      _ = self.advance()
+      _ = self.advance()
+      _ = try self.expect(.BlockEnd, "Expected '%}' after endif")
+    } else {
+      if (!self.atBlockKeyword("endif", "", "")) {
+        return .Err(tplErrLine(self.alloc, "Expected '{% endif %}'", line))
+      }
+      _ = self.advance()
+      _ = self.advance()
+      _ = try self.expect(.BlockEnd, "Expected '%}' after endif")
+    }
+
+    var n = newNode(.If, line)
+    n.a = cond
+    n.b = thenHead
+    n.c = elseHead
+    return self.addNode(n)
+  }
+
+  fn parseForBody(self: &mut Self, line: usize) -> Result<u32, Error> {
+    var varTok = try self.expectIdent("Expected loop variable name")
+    var inTok = self.peek()
+    if (!self.isKeyword(inTok, "in")) {
+      return .Err(tplErrLine(self.alloc, "Expected 'in' in for loop", inTok.line))
+    }
+    _ = self.advance()
+    var iterExpr = try self.parseExpr()
+    _ = try self.expect(.BlockEnd, "Expected '%}' after for header")
+    var bodyHead = try self.parseBlock("else", "endfor", "")
+    var elseHead: u32 = AST_NONE
+    if (self.atBlockKeyword("else", "", "")) {
+      _ = self.advance()
+      _ = self.advance()
+      _ = try self.expect(.BlockEnd, "Expected '%}' after for-else")
+      elseHead = try self.parseBlock("endfor", "", "")
+    }
+    if (!self.atBlockKeyword("endfor", "", "")) {
+      return .Err(tplErrLine(self.alloc, "Expected '{% endfor %}'", line))
+    }
+    _ = self.advance()
+    _ = self.advance()
+    _ = try self.expect(.BlockEnd, "Expected '%}' after endfor")
+
+    var n = newNode(.For, line)
+    n.strStart = varTok.start
+    n.strLen = varTok.len
+    n.a = iterExpr
+    n.b = bodyHead
+    n.c = elseHead
+    return self.addNode(n)
+  }
+
+  fn parseSetBody(self: &mut Self, line: usize) -> Result<u32, Error> {
+    var nameTok = try self.expectIdent("Expected variable name in set")
+    _ = try self.expect(.Eq, "Expected '=' in set")
+    var valExpr = try self.parseExpr()
+    _ = try self.expect(.BlockEnd, "Expected '%}' after set")
+
+    var n = newNode(.Set, line)
+    n.strStart = nameTok.start
+    n.strLen = nameTok.len
+    n.a = valExpr
+    return self.addNode(n)
+  }
+
+  fn parseExpr(self: &mut Self) -> Result<u32, Error> {
+    return self.parseOr()
+  }
+
+  fn parseOr(self: &mut Self) -> Result<u32, Error> {
+    var left = try self.parseAnd()
+    while (self.isKeyword(self.peek(), "or")) {
+      var opTok = self.advance()
+      var right = try self.parseAnd()
+      var n = newNode(.Binary, opTok.line)
+      n.op = .Or
+      n.a = left
+      n.b = right
+      left = try self.addNode(n)
+    }
+    return .Ok(left)
+  }
+
+  fn parseAnd(self: &mut Self) -> Result<u32, Error> {
+    var left = try self.parseNot()
+    while (self.isKeyword(self.peek(), "and")) {
+      var opTok = self.advance()
+      var right = try self.parseNot()
+      var n = newNode(.Binary, opTok.line)
+      n.op = .And
+      n.a = left
+      n.b = right
+      left = try self.addNode(n)
+    }
+    return .Ok(left)
+  }
+
+  fn parseNot(self: &mut Self) -> Result<u32, Error> {
+    if (self.isKeyword(self.peek(), "not")) {
+      var opTok = self.advance()
+      var operand = try self.parseNot()
+      var n = newNode(.Unary, opTok.line)
+      n.op = .Not
+      n.a = operand
+      return self.addNode(n)
+    }
+    return self.parseCompare()
+  }
+
+  fn parseCompare(self: &mut Self) -> Result<u32, Error> {
+    var left = try self.parseConcat()
+    var t = self.peek()
+    var op: OpKind = .None
+    if (t.kind == .EqEq) { op = .Eq }
+    else if (t.kind == .NotEq) { op = .Ne }
+    else if (t.kind == .Lt) { op = .Lt }
+    else if (t.kind == .Le) { op = .Le }
+    else if (t.kind == .Gt) { op = .Gt }
+    else if (t.kind == .Ge) { op = .Ge }
+    else if (self.isKeyword(t, "in")) { op = .In }
+    else if (self.isKeyword(t, "not") && self.isKeyword(self.peekAt(1), "in")) {
+      _ = self.advance()
+      op = .NotIn
+    } else if (self.isKeyword(t, "is")) {
+      var opTok = self.advance()
+      var negated = false
+      if (self.isKeyword(self.peek(), "not")) {
+        _ = self.advance()
+        negated = true
+      }
+      var testTok = try self.expectIdent("Expected test name after 'is'")
+      var n = newNode(.Binary, opTok.line)
+      n.op = negated ? .IsNotTest : .IsTest
+      n.a = left
+      n.strStart = testTok.start
+      n.strLen = testTok.len
+      return self.addNode(n)
+    }
+
+    if (op != .None) {
+      var opTok = self.advance()
+      var right = try self.parseConcat()
+      var n = newNode(.Binary, opTok.line)
+      n.op = op
+      n.a = left
+      n.b = right
+      return self.addNode(n)
+    }
+    return .Ok(left)
+  }
+
+  fn parseConcat(self: &mut Self) -> Result<u32, Error> {
+    var left = try self.parseAdd()
+    while (self.peek().kind == .Tilde) {
+      var opTok = self.advance()
+      var right = try self.parseAdd()
+      var n = newNode(.Binary, opTok.line)
+      n.op = .Concat
+      n.a = left
+      n.b = right
+      left = try self.addNode(n)
+    }
+    return .Ok(left)
+  }
+
+  fn parseAdd(self: &mut Self) -> Result<u32, Error> {
+    var left = try self.parseMul()
+    while (true) {
+      var t = self.peek()
+      if (t.kind != .Plus && t.kind != .Minus) {
+        break
+      }
+      _ = self.advance()
+      var right = try self.parseMul()
+      var n = newNode(.Binary, t.line)
+      n.op = t.kind == .Plus ? .Add : .Sub
+      n.a = left
+      n.b = right
+      left = try self.addNode(n)
+    }
+    return .Ok(left)
+  }
+
+  fn parseMul(self: &mut Self) -> Result<u32, Error> {
+    var left = try self.parseUnary()
+    while (true) {
+      var t = self.peek()
+      var op: OpKind = .None
+      if (t.kind == .Star) { op = .Mul }
+      else if (t.kind == .Slash) { op = .Div }
+      else if (t.kind == .SlashSlash) { op = .IntDiv }
+      else if (t.kind == .Percent) { op = .Mod }
+      else { break }
+      _ = self.advance()
+      var right = try self.parseUnary()
+      var n = newNode(.Binary, t.line)
+      n.op = op
+      n.a = left
+      n.b = right
+      left = try self.addNode(n)
+    }
+    return .Ok(left)
+  }
+
+  fn parseUnary(self: &mut Self) -> Result<u32, Error> {
+    var t = self.peek()
+    if (t.kind == .Minus) {
+      _ = self.advance()
+      var operand = try self.parseUnary()
+      var n = newNode(.Unary, t.line)
+      n.op = .Neg
+      n.a = operand
+      return self.addNode(n)
+    }
+    if (t.kind == .Plus) {
+      _ = self.advance()
+      var operand = try self.parseUnary()
+      var n = newNode(.Unary, t.line)
+      n.op = .Pos
+      n.a = operand
+      return self.addNode(n)
+    }
+    return self.parsePostfix()
+  }
+
+  fn parseArgList(self: &mut Self, headOut: &mut u32, countOut: &mut u32) -> Result<bool, Error> {
+    var head: u32 = AST_NONE
+    var tail: u32 = AST_NONE
+    var count: u32 = 0
+    _ = try self.expect(.LParen, "Expected '('")
+    if (self.peek().kind != .RParen) {
+      while (true) {
+        var kwStart: usize = 0
+        var kwLen: usize = 0
+        if (self.peek().kind == .Ident && self.peekAt(1).kind == .Eq) {
+          var kTok = self.advance()
+          _ = self.advance()
+          kwStart = kTok.start
+          kwLen = kTok.len
+        }
+        var expr = try self.parseExpr()
+        var argNode = newNode(.Arg, self.peek().line)
+        argNode.a = expr
+        argNode.strStart = kwStart
+        argNode.strLen = kwLen
+        var argId = try self.addNode(argNode)
+        if (head == AST_NONE) {
+          head = argId
+          tail = argId
+        } else {
+          var tailNode = match self.nodes.getMut(@cast<usize>(tail)) {
+            .Some(n) => n,
+            .None => { return .Err(tplErr(self.alloc, "Internal parser error")) },
+          }
+          tailNode.next = argId
+          tail = argId
+        }
+        count = count + 1
+        if (self.peek().kind == .Comma) {
+          _ = self.advance()
+          if (self.peek().kind == .RParen) {
+            break
+          }
+          continue
+        }
+        break
+      }
+    }
+    _ = try self.expect(.RParen, "Expected ')'")
+    *headOut = head
+    *countOut = count
+    return .Ok(true)
+  }
+
+  fn parsePostfix(self: &mut Self) -> Result<u32, Error> {
+    var left = try self.parsePrimary()
+    while (true) {
+      var t = self.peek()
+      if (t.kind == .Dot) {
+        _ = self.advance()
+        var attrTok = try self.expectIdent("Expected attribute name after '.'")
+        var n = newNode(.Attr, attrTok.line)
+        n.a = left
+        n.strStart = attrTok.start
+        n.strLen = attrTok.len
+        left = try self.addNode(n)
+        continue
+      }
+      if (t.kind == .LBracket) {
+        _ = self.advance()
+        var keyExpr = try self.parseExpr()
+        _ = try self.expect(.RBracket, "Expected ']'")
+        var n = newNode(.Index, t.line)
+        n.a = left
+        n.b = keyExpr
+        left = try self.addNode(n)
+        continue
+      }
+      if (t.kind == .LParen) {
+        var argHead: u32 = AST_NONE
+        var argCount: u32 = 0
+        try self.parseArgList(&mut argHead, &mut argCount)
+        var n = newNode(.Call, t.line)
+        n.a = left
+        n.b = argHead
+        n.ival = @cast<i64>(argCount)
+        left = try self.addNode(n)
+        continue
+      }
+      if (t.kind == .Pipe) {
+        _ = self.advance()
+        var fTok = try self.expectIdent("Expected filter name after '|'")
+        var argHead: u32 = AST_NONE
+        var argCount: u32 = 0
+        if (self.peek().kind == .LParen) {
+          try self.parseArgList(&mut argHead, &mut argCount)
+        }
+        var n = newNode(.Filter, fTok.line)
+        n.a = left
+        n.b = argHead
+        n.ival = @cast<i64>(argCount)
+        n.strStart = fTok.start
+        n.strLen = fTok.len
+        left = try self.addNode(n)
+        continue
+      }
+      break
+    }
+    return .Ok(left)
+  }
+
+  fn parsePrimary(self: &mut Self) -> Result<u32, Error> {
+    var t = self.peek()
+    if (t.kind == .StrLit) {
+      _ = self.advance()
+      var n = newNode(.LitStr, t.line)
+      n.strStart = t.start
+      n.strLen = t.len
+      return self.addNode(n)
+    }
+    if (t.kind == .IntLit) {
+      _ = self.advance()
+      var n = newNode(.LitInt, t.line)
+      n.ival = t.ival
+      return self.addNode(n)
+    }
+    if (t.kind == .FloatLit) {
+      _ = self.advance()
+      var n = newNode(.LitFloat, t.line)
+      n.fval = t.fval
+      return self.addNode(n)
+    }
+    if (t.kind == .Ident) {
+      _ = self.advance()
+      var s = self.tokStr(t)
+      if (text.eq(s, "true") || text.eq(s, "True")) {
+        var n = newNode(.LitBool, t.line)
+        n.bval = true
+        return self.addNode(n)
+      }
+      if (text.eq(s, "false") || text.eq(s, "False")) {
+        var n = newNode(.LitBool, t.line)
+        n.bval = false
+        return self.addNode(n)
+      }
+      if (text.eq(s, "none") || text.eq(s, "None") || text.eq(s, "null")) {
+        return self.addNode(newNode(.LitNull, t.line))
+      }
+      var n = newNode(.Ident, t.line)
+      n.strStart = t.start
+      n.strLen = t.len
+      return self.addNode(n)
+    }
+    if (t.kind == .LParen) {
+      _ = self.advance()
+      var inner = try self.parseExpr()
+      _ = try self.expect(.RParen, "Expected ')'")
+      return .Ok(inner)
+    }
+    if (t.kind == .LBracket) {
+      _ = self.advance()
+      var head: u32 = AST_NONE
+      var tail: u32 = AST_NONE
+      var count: u32 = 0
+      if (self.peek().kind != .RBracket) {
+        while (true) {
+          var elem = try self.parseExpr()
+          var argNode = newNode(.Arg, self.peek().line)
+          argNode.a = elem
+          var argId = try self.addNode(argNode)
+          if (head == AST_NONE) {
+            head = argId
+            tail = argId
+          } else {
+            var tailNode = match self.nodes.getMut(@cast<usize>(tail)) {
+              .Some(n) => n,
+              .None => { return .Err(tplErr(self.alloc, "Internal parser error")) },
+            }
+            tailNode.next = argId
+            tail = argId
+          }
+          count = count + 1
+          if (self.peek().kind == .Comma) {
+            _ = self.advance()
+            if (self.peek().kind == .RBracket) {
+              break
+            }
+            continue
+          }
+          break
+        }
+      }
+      _ = try self.expect(.RBracket, "Expected ']'")
+      var n = newNode(.List, t.line)
+      n.b = head
+      n.ival = @cast<i64>(count)
+      return self.addNode(n)
+    }
+    return .Err(tplErrLine(self.alloc, "Expected expression", t.line))
+  }
+}
+
+fn compileTemplate(a: AllocRef, src: str) -> Result<CompiledTemplate, Error> {
+  var pool = ByteBuf.new(a)
+  var tokens = Vec<Token>.new(a)
+  try lexTemplate(a, src, &mut pool, &mut tokens)
+
+  var nodes = Vec<AstNode>.new(a)
+  var parser = Parser {
+    .alloc = a,
+    .tokens = tokens.asSlice(),
+    .pool = &pool,
+    .nodes = &mut nodes,
+    .pos = 0,
+  }
+  var root = try parser.parseBlock("", "", "")
+  if (parser.peek().kind != .Eof) {
+    return .Err(tplErrLine(a, "Unexpected trailing template block", parser.peek().line))
+  }
+  return .Ok(CompiledTemplate {
+    .pool = pool,
+    .nodes = nodes,
+    .root = root,
+  })
+}
+
+// --- Evaluator ---
+enum TValKind : u8 {
+  Undefined,
+  Null,
+  Bool,
+  Int,
+  Float,
+  Str,
+  SafeStr,
+  JsonNode,
+  LoopObj,
+  List,
+}
+
+struct TVal {
+  kind: TValKind,
+  bval: bool,
+  ival: i64,
+  fval: f64,
+  start: usize,
+  len: usize,
+  nodeId: u32,
+}
+
+fn tvUndef() -> TVal {
+  return TVal {
+    .kind = .Undefined, .bval = false, .ival = 0, .fval = 0.0, .start = 0, .len = 0, .nodeId = JNONE
+  }
+}
+
+fn tvNull() -> TVal {
+  return TVal {
+    .kind = .Null, .bval = false, .ival = 0, .fval = 0.0, .start = 0, .len = 0, .nodeId = JNONE
+  }
+}
+
+fn tvBool(b: bool) -> TVal {
+  return TVal {
+    .kind = .Bool, .bval = b, .ival = 0, .fval = 0.0, .start = 0, .len = 0, .nodeId = JNONE
+  }
+}
+
+fn tvInt(v: i64) -> TVal {
+  return TVal {
+    .kind = .Int, .bval = false, .ival = v, .fval = 0.0, .start = 0, .len = 0, .nodeId = JNONE
+  }
+}
+
+fn tvFloat(v: f64) -> TVal {
+  return TVal {
+    .kind = .Float, .bval = false, .ival = 0, .fval = v, .start = 0, .len = 0, .nodeId = JNONE
+  }
+}
+
+fn tvStr(start: usize, len: usize) -> TVal {
+  return TVal {
+    .kind = .Str, .bval = false, .ival = 0, .fval = 0.0, .start = start, .len = len, .nodeId = JNONE
+  }
+}
+
+fn tvSafeStr(start: usize, len: usize) -> TVal {
+  return TVal {
+    .kind = .SafeStr, .bval = false, .ival = 0, .fval = 0.0, .start = start, .len = len, .nodeId = JNONE
+  }
+}
+
+fn tvJson(nodeId: u32) -> TVal {
+  return TVal {
+    .kind = .JsonNode, .bval = false, .ival = 0, .fval = 0.0, .start = 0, .len = 0, .nodeId = nodeId
+  }
+}
+
+fn tvLoop(index0: usize, total: usize) -> TVal {
+  return TVal {
+    .kind = .LoopObj, .bval = false, .ival = 0, .fval = 0.0, .start = index0, .len = total, .nodeId = JNONE
+  }
+}
+
+fn tvList(start: usize, len: usize) -> TVal {
+  return TVal {
+    .kind = .List, .bval = false, .ival = 0, .fval = 0.0, .start = start, .len = len, .nodeId = JNONE
+  }
+}
+
+struct LocalBinding {
+  nameStart: usize,
+  nameLen: usize,
+  val: TVal,
+}
+
+struct EvalCtx<'a> {
+  alloc: AllocRef,
+  tpl: &'a CompiledTemplate,
+  ctx: &'a JDoc,
+  safeKeys: &'a [str],
+  appName: str,
+  appUrl: str,
+  csrfToken: str,
+  strPool: ByteBuf,
+  listPool: Vec<TVal>,
+  locals: Vec<LocalBinding>,
+  out: ByteBuf,
+}
+
+fn writeFloat(a: AllocRef, buf: &mut ByteBuf, v: f64) -> Result<bool, Error> {
+  if (v != v) {
+    return bufPushStr(a, buf, "NaN")
+  }
+  var val = v
+  if (val < 0.0) {
+    try bufPush(a, buf, '-')
+    val = -val
+  }
+  var intPart = @cast<u64>(val)
+  try bufPushU64(a, buf, intPart)
+  var frac = val - @cast<f64>(intPart)
+  if (frac > 0.0000005) {
+    var scaled = @cast<u64>(frac * 1000000.0 + 0.5)
+    if (scaled >= 1000000u64) {
+      scaled = 999999u64
+    }
+    var digits: [6]u8 = {}
+    var i: usize = 6
+    while (i > 0) {
+      i = i - 1
+      digits[i] = @cast<u8>('0' + (scaled % 10))
+      scaled = scaled / 10
+    }
+    var end: usize = 6
+    while (end > 0 && digits[end - 1] == '0') {
+      end = end - 1
+    }
+    if (end > 0) {
+      try bufPush(a, buf, '.')
+      var j: usize = 0
+      while (j < end) {
+        try bufPush(a, buf, digits[j])
+        j = j + 1
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+fn isSafeKey(safeKeys: &[str], name: str) -> bool {
+  var i: usize = 0
+  while (i < safeKeys.len) {
+    if (text.eq(safeKeys[i], name)) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn countUtf8Chars(s: str) -> usize {
+  var count: usize = 0
+  var i: usize = 0
+  while (i < s.len) {
+    if ((s[i] & 0xC0) != 0x80) {
+      count = count + 1
+    }
+    i = i + 1
+  }
+  return count
+}
+
+fn utf8ByteLenForChars(s: str, maxChars: usize) -> usize {
+  var count: usize = 0
+  var i: usize = 0
+  while (i < s.len) {
+    if ((s[i] & 0xC0) != 0x80) {
+      if (count >= maxChars) {
+        return i
+      }
+      count = count + 1
+    }
+    i = i + 1
+  }
+  return s.len
+}
+
+fn pushTwoDigits(a: AllocRef, buf: &mut ByteBuf, v: i32) -> Result<bool, Error> {
+  try bufPush(a, buf, @cast<u8>('0' + (v / 10)))
+  return bufPush(a, buf, @cast<u8>('0' + (v % 10)))
+}
+
+fn formatDateStrftime(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  fmt: str,
+  year: i32,
+  month: i32,
+  day: i32,
+  hour: i32,
+  min: i32,
+  sec: i32,
+) -> Result<bool, Error> {
+  var i: usize = 0
+  while (i < fmt.len) {
+    if (fmt[i] == '%' && i + 1 < fmt.len) {
+      var noPad = false
+      i = i + 1
+      if (fmt[i] == '-' && i + 1 < fmt.len) {
+        noPad = true
+        i = i + 1
+      }
+      var spec = fmt[i]
+      if (spec == 'Y') {
+        var y = year
+        var tmp: [4]u8 = {
+          @cast<u8>('0' + ((y / 1000) % 10)),
+          @cast<u8>('0' + ((y / 100) % 10)),
+          @cast<u8>('0' + ((y / 10) % 10)),
+          @cast<u8>('0' + (y % 10)),
+        }
+        var k: usize = 0
+        while (k < 4) {
+          try bufPush(a, out, tmp[k])
+          k = k + 1
+        }
+      } else if (spec == 'm') {
+        if (noPad && month < 10) { try bufPush(a, out, @cast<u8>('0' + month)) }
+        else { try pushTwoDigits(a, out, month) }
+      } else if (spec == 'd') {
+        if (noPad && day < 10) { try bufPush(a, out, @cast<u8>('0' + day)) }
+        else { try pushTwoDigits(a, out, day) }
+      } else if (spec == 'B') {
+        if (month >= 1 && month <= 12) { try bufPushStr(a, out, MONTH_FULL[@cast<usize>(month - 1)]) }
+      } else if (spec == 'b') {
+        if (month >= 1 && month <= 12) { try bufPushStr(a, out, MONTH_ABBR[@cast<usize>(month - 1)]) }
+      } else if (spec == 'H') {
+        if (noPad && hour < 10) { try bufPush(a, out, @cast<u8>('0' + hour)) }
+        else { try pushTwoDigits(a, out, hour) }
+      } else if (spec == 'I') {
+        var h12 = hour % 12
+        if (h12 == 0) { h12 = 12 }
+        if (noPad && h12 < 10) { try bufPush(a, out, @cast<u8>('0' + h12)) }
+        else { try pushTwoDigits(a, out, h12) }
+      } else if (spec == 'M') {
+        try pushTwoDigits(a, out, min)
+      } else if (spec == 'S') {
+        try pushTwoDigits(a, out, sec)
+      } else if (spec == 'p') {
+        try bufPushStr(a, out, hour < 12 ? "AM" : "PM")
+      } else if (spec == '%') {
+        try bufPush(a, out, '%')
+      } else {
+        try bufPush(a, out, '%')
+        try bufPush(a, out, spec)
+      }
+      i = i + 1
+      continue
+    }
+    try bufPush(a, out, fmt[i])
+    i = i + 1
+  }
+  return .Ok(true)
+}
+
+fn writeJsEscapedJson(a: AllocRef, jsonStr: str, out: &mut ByteBuf) -> Result<bool, Error> {
+  // Exact match to upstream `laravel::view::js`: wraps JSON in `JSON.parse(\`...\`)`.
+  try bufPushStr(a, out, "JSON.parse(`")
+  var i: usize = 0
+  while (i < jsonStr.len) {
+    var c = jsonStr[i]
+    // Detect UTF-8 U+2028 (E2 80 A8) and U+2029 (E2 80 A9).
+    if (c == 0xE2 && i + 2 < jsonStr.len && jsonStr[i + 1] == 0x80 && (jsonStr[i + 2] == 0xA8 || jsonStr[i + 2] == 0xA9)) {
+      if (jsonStr[i + 2] == 0xA8) {
+        try bufPushStr(a, out, "\\u2028")
+      } else {
+        try bufPushStr(a, out, "\\u2029")
+      }
+      i = i + 3
+      continue
+    }
+    if (c == '\\') { try bufPushStr(a, out, "\\\\") }
+    else if (c == '"') { try bufPushStr(a, out, "\\u0022") }
+    else if (c == '\'') { try bufPushStr(a, out, "\\u0027") }
+    else if (c == '`') { try bufPushStr(a, out, "\\u0060") }
+    else if (c == '$') { try bufPushStr(a, out, "\\u0024") }
+    else if (c == '<') { try bufPushStr(a, out, "\\u003C") }
+    else if (c == '>') { try bufPushStr(a, out, "\\u003E") }
+    else if (c == '&') { try bufPushStr(a, out, "\\u0026") }
+    else { try bufPush(a, out, c) }
+    i = i + 1
+  }
+  return bufPushStr(a, out, "`)")
+}
+
+impl<'a> EvalCtx<'a> {
+  fn tplStr(self: &Self, start: usize, len: usize) -> str {
+    var bytes = self.tpl.pool.asBytes()
+    return bytes[start..start + len]
+  }
+
+  fn poolStr(self: &Self, start: usize, len: usize) -> str {
+    var bytes = self.strPool.asBytes()
+    return bytes[start..start + len]
+  }
+
+  fn pushLocal(self: &mut Self, nameStart: usize, nameLen: usize, val: TVal) -> Result<bool, Error> {
+    var binding = LocalBinding {
+      .nameStart = nameStart,
+      .nameLen = nameLen,
+      .val = val,
+    }
+    return match self.locals.push(binding) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(oomErr(self.alloc)),
+    }
+  }
+
+  fn setLocalOrPush(self: &mut Self, name: str, val: TVal) -> Result<bool, Error> {
+    var i = self.locals.len()
+    while (i > 0) {
+      i = i - 1
+      var b = self.locals.at(i)
+      if (text.eq(self.poolStr(b.nameStart, b.nameLen), name)) {
+        var slot = match self.locals.getMut(i) {
+          .Some(s) => s,
+          .None => { return .Ok(false) },
+        }
+        slot.val = val
+        return .Ok(true)
+      }
+    }
+    var ns = try pushPoolStr(self.alloc, &mut self.strPool, name)
+    return self.pushLocal(ns, name.len, val)
+  }
+
+  fn lookupVar(self: &mut Self, name: str) -> Result<TVal, Error> {
+    var i = self.locals.len()
+    while (i > 0) {
+      i = i - 1
+      var b = self.locals.at(i)
+      if (text.eq(self.poolStr(b.nameStart, b.nameLen), name)) {
+        return .Ok(b.val)
+      }
+    }
+    var root = self.ctx.rootId()
+    if (root != JNONE) {
+      var child = self.ctx.get(root, name)
+      if (child != JNONE) {
+        if (isSafeKey(self.safeKeys, name)) {
+          if (self.ctx.kindOf(child) == .Str) {
+            var s = self.ctx.nodeStr(child)
+            var start = try pushPoolStr(self.alloc, &mut self.strPool, s)
+            return .Ok(tvSafeStr(start, s.len))
+          }
+        }
+        return .Ok(tvJson(child))
+      }
+    }
+    if (text.eq(name, "app_name") && self.appName.len > 0) {
+      var start = try pushPoolStr(self.alloc, &mut self.strPool, self.appName)
+      return .Ok(tvStr(start, self.appName.len))
+    }
+    if (text.eq(name, "app_url") && self.appUrl.len > 0) {
+      var start = try pushPoolStr(self.alloc, &mut self.strPool, self.appUrl)
+      return .Ok(tvStr(start, self.appUrl.len))
+    }
+    return .Ok(tvUndef())
+  }
+
+  fn jBool(self: &Self, id: u32) -> bool {
+    return match self.ctx.node(id) {
+      .Some(n) => n.bval,
+      .None => false,
+    }
+  }
+
+  fn jInt(self: &Self, id: u32) -> i64 {
+    return match self.ctx.node(id) {
+      .Some(n) => n.ival,
+      .None => 0i64,
+    }
+  }
+
+  fn jFloat(self: &Self, id: u32) -> f64 {
+    return match self.ctx.node(id) {
+      .Some(n) => n.fval,
+      .None => 0.0,
+    }
+  }
+
+  fn isTruthy(self: &Self, v: TVal) -> bool {
+    return match v.kind {
+      .Undefined => false,
+      .Null => false,
+      .Bool => v.bval,
+      .Int => v.ival != 0,
+      .Float => v.fval != 0.0,
+      .Str => v.len > 0,
+      .SafeStr => v.len > 0,
+      .LoopObj => true,
+      .List => v.len > 0,
+      .JsonNode => {
+        if (v.nodeId == JNONE) { return false }
+        var k = self.ctx.kindOf(v.nodeId)
+        return match k {
+          .Null => false,
+          .Bool => self.jBool(v.nodeId),
+          .Int => self.jInt(v.nodeId) != 0,
+          .Float => self.jFloat(v.nodeId) != 0.0,
+          .Str => self.ctx.nodeStr(v.nodeId).len > 0,
+          .Array => self.ctx.arrLen(v.nodeId) > 0,
+          .Object => self.ctx.objLen(v.nodeId) > 0,
+        }
+      },
+    }
+  }
+
+  fn isNumber(self: &Self, v: TVal) -> bool {
+    if (v.kind == .Int || v.kind == .Float) { return true }
+    if (v.kind == .JsonNode && v.nodeId != JNONE) {
+      var k = self.ctx.kindOf(v.nodeId)
+      return k == .Int || k == .Float
+    }
+    return false
+  }
+
+  fn asInt(self: &Self, v: TVal) -> Option<i64> {
+    if (v.kind == .Int) { return .Some(v.ival) }
+    if (v.kind == .JsonNode && v.nodeId != JNONE && self.ctx.kindOf(v.nodeId) == .Int) {
+      return .Some(self.jInt(v.nodeId))
+    }
+    return .None
+  }
+
+  fn asFloat(self: &Self, v: TVal) -> Option<f64> {
+    if (v.kind == .Float) { return .Some(v.fval) }
+    if (v.kind == .Int) { return .Some(@cast<f64>(v.ival)) }
+    if (v.kind == .JsonNode && v.nodeId != JNONE) {
+      var k = self.ctx.kindOf(v.nodeId)
+      if (k == .Float) { return .Some(self.jFloat(v.nodeId)) }
+      if (k == .Int) { return .Some(@cast<f64>(self.jInt(v.nodeId))) }
+    }
+    return .None
+  }
+
+  fn asBool(self: &Self, v: TVal) -> Option<bool> {
+    if (v.kind == .Bool) { return .Some(v.bval) }
+    if (v.kind == .JsonNode && v.nodeId != JNONE && self.ctx.kindOf(v.nodeId) == .Bool) {
+      return .Some(self.jBool(v.nodeId))
+    }
+    return .None
+  }
+
+  fn asRawStr(self: &Self, v: TVal) -> Option<str> {
+    if (v.kind == .Str || v.kind == .SafeStr) {
+      return .Some(self.poolStr(v.start, v.len))
+    }
+    if (v.kind == .JsonNode && v.nodeId != JNONE && self.ctx.kindOf(v.nodeId) == .Str) {
+      return .Some(self.ctx.nodeStr(v.nodeId))
+    }
+    return .None
+  }
+
+  fn isNullVal(self: &Self, v: TVal) -> bool {
+    if (v.kind == .Null) { return true }
+    if (v.kind == .JsonNode && (v.nodeId == JNONE || self.ctx.kindOf(v.nodeId) == .Null)) {
+      return true
+    }
+    return false
+  }
+
+  fn writeValPlain(self: &Self, v: TVal, out: &mut ByteBuf) -> Result<bool, Error> {
+    return match v.kind {
+      .Undefined => .Ok(true),
+      .Null => .Ok(true),
+      .Bool => bufPushStr(self.alloc, out, v.bval ? "true" : "false"),
+      .Int => bufPushI64(self.alloc, out, v.ival),
+      .Float => writeFloat(self.alloc, out, v.fval),
+      .Str => bufPushStr(self.alloc, out, self.poolStr(v.start, v.len)),
+      .SafeStr => bufPushStr(self.alloc, out, self.poolStr(v.start, v.len)),
+      .LoopObj => bufPushStr(self.alloc, out, "[loop]"),
+      .List => {
+        try bufPush(self.alloc, out, '[')
+        var i: usize = 0
+        while (i < v.len) {
+          if (i > 0) { try bufPushStr(self.alloc, out, ", ") }
+          try self.writeValPlain(*self.listPool.at(v.start + i), out)
+          i = i + 1
+        }
+        return bufPush(self.alloc, out, ']')
+      },
+      .JsonNode => {
+        if (v.nodeId == JNONE) { return .Ok(true) }
+        var k = self.ctx.kindOf(v.nodeId)
+        return match k {
+          .Null => .Ok(true),
+          .Bool => bufPushStr(self.alloc, out, self.jBool(v.nodeId) ? "true" : "false"),
+          .Int => bufPushI64(self.alloc, out, self.jInt(v.nodeId)),
+          .Float => writeFloat(self.alloc, out, self.jFloat(v.nodeId)),
+          .Str => bufPushStr(self.alloc, out, self.ctx.nodeStr(v.nodeId)),
+          .Array => self.writeValAsJson(v, out),
+          .Object => self.writeValAsJson(v, out),
+        }
+      },
+    }
+  }
+
+  fn writeValAsJson(self: &Self, v: TVal, out: &mut ByteBuf) -> Result<bool, Error> {
+    if (v.kind == .JsonNode && v.nodeId != JNONE) {
+      var w = JsonBufWriter.new(out)
+      match self.ctx.writeTo(v.nodeId, &mut w) {
+        .Ok(_) => { return .Ok(true) },
+        .Err(_) => { return .Err(oomErr(self.alloc)) },
+      }
+    }
+    if (v.kind == .Undefined || v.kind == .Null) {
+      return bufPushStr(self.alloc, out, "null")
+    }
+    if (v.kind == .Bool) {
+      return bufPushStr(self.alloc, out, v.bval ? "true" : "false")
+    }
+    if (v.kind == .Int) {
+      return bufPushI64(self.alloc, out, v.ival)
+    }
+    if (v.kind == .Float) {
+      return writeFloat(self.alloc, out, v.fval)
+    }
+    if (v.kind == .Str || v.kind == .SafeStr) {
+      var w = JsonBufWriter.new(out)
+      match bufWriteEscapedStr(&mut w, self.poolStr(v.start, v.len)) {
+        .Ok(_) => { return .Ok(true) },
+        .Err(_) => { return .Err(oomErr(self.alloc)) },
+      }
+    }
+    if (v.kind == .List) {
+      try bufPush(self.alloc, out, '[')
+      var i: usize = 0
+      while (i < v.len) {
+        if (i > 0) { try bufPush(self.alloc, out, ',') }
+        try self.writeValAsJson(*self.listPool.at(v.start + i), out)
+        i = i + 1
+      }
+      return bufPush(self.alloc, out, ']')
+    }
+    return bufPushStr(self.alloc, out, "null")
+  }
+
+  fn writeValToBufEscaped(self: &Self, v: TVal, line: usize, out: &mut ByteBuf) -> Result<bool, Error> {
+    if (v.kind == .Undefined) {
+      return .Err(tplErrLine(self.alloc, "Undefined variable", line))
+    }
+    if (v.kind == .Null) {
+      return .Ok(true)
+    }
+    if (v.kind == .SafeStr) {
+      return bufPushStr(self.alloc, out, self.poolStr(v.start, v.len))
+    }
+    if (v.kind == .Bool) {
+      return bufPushStr(self.alloc, out, v.bval ? "true" : "false")
+    }
+    if (v.kind == .Int) {
+      return bufPushI64(self.alloc, out, v.ival)
+    }
+    if (v.kind == .Float) {
+      return writeFloat(self.alloc, out, v.fval)
+    }
+    if (v.kind == .Str) {
+      return match html.escapeInto(self.poolStr(v.start, v.len), out) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err(oomErr(self.alloc)),
+      }
+    }
+    if (v.kind == .JsonNode) {
+      if (v.nodeId == JNONE) { return .Ok(true) }
+      var k = self.ctx.kindOf(v.nodeId)
+      if (k == .Null) { return .Ok(true) }
+      if (k == .Bool) { return bufPushStr(self.alloc, out, self.jBool(v.nodeId) ? "true" : "false") }
+      if (k == .Int) { return bufPushI64(self.alloc, out, self.jInt(v.nodeId)) }
+      if (k == .Float) { return writeFloat(self.alloc, out, self.jFloat(v.nodeId)) }
+      if (k == .Str) {
+        return match html.escapeInto(self.ctx.nodeStr(v.nodeId), out) {
+          .Ok(_) => .Ok(true),
+          .Err(_) => .Err(oomErr(self.alloc)),
+        }
+      }
+      var tmp = ByteBuf.new(self.alloc)
+      try self.writeValAsJson(v, &mut tmp)
+      return match html.escapeInto(tmp.asStr(), out) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err(oomErr(self.alloc)),
+      }
+    }
+    var tmp = ByteBuf.new(self.alloc)
+    try self.writeValPlain(v, &mut tmp)
+    return match html.escapeInto(tmp.asStr(), out) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(oomErr(self.alloc)),
+    }
+  }
+
+  fn writeValOutput(self: &mut Self, v: TVal, line: usize) -> Result<bool, Error> {
+    if (v.kind == .Undefined) {
+      return .Err(tplErrLine(self.alloc, "Undefined variable", line))
+    }
+    if (v.kind == .Null) {
+      return .Ok(true)
+    }
+    if (v.kind == .SafeStr) {
+      var bytes = self.strPool.asBytes()
+      return bufPushStr(self.alloc, &mut self.out, bytes[v.start..v.start + v.len])
+    }
+    if (v.kind == .Bool) {
+      return bufPushStr(self.alloc, &mut self.out, v.bval ? "true" : "false")
+    }
+    if (v.kind == .Int) {
+      return bufPushI64(self.alloc, &mut self.out, v.ival)
+    }
+    if (v.kind == .Float) {
+      return writeFloat(self.alloc, &mut self.out, v.fval)
+    }
+    if (v.kind == .Str) {
+      var bytes = self.strPool.asBytes()
+      return match html.escapeInto(bytes[v.start..v.start + v.len], &mut self.out) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err(oomErr(self.alloc)),
+      }
+    }
+    if (v.kind == .JsonNode) {
+      if (v.nodeId == JNONE) { return .Ok(true) }
+      var k = self.ctx.kindOf(v.nodeId)
+      if (k == .Null) { return .Ok(true) }
+      if (k == .Bool) {
+        var bv = self.jBool(v.nodeId)
+        return bufPushStr(self.alloc, &mut self.out, bv ? "true" : "false")
+      }
+      if (k == .Int) {
+        var iv = self.jInt(v.nodeId)
+        return bufPushI64(self.alloc, &mut self.out, iv)
+      }
+      if (k == .Float) {
+        var fv = self.jFloat(v.nodeId)
+        return writeFloat(self.alloc, &mut self.out, fv)
+      }
+      if (k == .Str) {
+        return match html.escapeInto(self.ctx.nodeStr(v.nodeId), &mut self.out) {
+          .Ok(_) => .Ok(true),
+          .Err(_) => .Err(oomErr(self.alloc)),
+        }
+      }
+      var tmp = ByteBuf.new(self.alloc)
+      try self.writeValAsJson(v, &mut tmp)
+      return match html.escapeInto(tmp.asStr(), &mut self.out) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err(oomErr(self.alloc)),
+      }
+    }
+    var tmp = ByteBuf.new(self.alloc)
+    try self.writeValPlain(v, &mut tmp)
+    return match html.escapeInto(tmp.asStr(), &mut self.out) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(oomErr(self.alloc)),
+    }
+  }
+
+  fn valEq(self: &Self, a: TVal, b: TVal) -> bool {
+    if (a.kind == .Undefined && b.kind == .Undefined) { return true }
+    if (self.isNullVal(a) && self.isNullVal(b)) { return true }
+    if (self.isNumber(a) && self.isNumber(b)) {
+      match self.asInt(a) {
+        .Some(ia) => {
+          match self.asInt(b) {
+            .Some(ib) => { return ia == ib },
+            .None => {},
+          }
+        },
+        .None => {},
+      }
+      match self.asFloat(a) {
+        .Some(fa) => {
+          match self.asFloat(b) {
+            .Some(fb) => { return fa == fb },
+            .None => {},
+          }
+        },
+        .None => {},
+      }
+    }
+    match self.asBool(a) {
+      .Some(ba) => {
+        match self.asBool(b) {
+          .Some(bb) => { return ba == bb },
+          .None => { return false },
+        }
+      },
+      .None => {},
+    }
+    match self.asRawStr(a) {
+      .Some(sa) => {
+        match self.asRawStr(b) {
+          .Some(sb) => { return text.eq(sa, sb) },
+          .None => { return false },
+        }
+      },
+      .None => {},
+    }
+    return false
+  }
+
+  fn valCmp(self: &Self, a: TVal, b: TVal) -> Option<i32> {
+    if (self.isNumber(a) && self.isNumber(b)) {
+      match self.asInt(a) {
+        .Some(ia) => {
+          match self.asInt(b) {
+            .Some(ib) => {
+              if (ia < ib) { return .Some(-1) }
+              if (ia > ib) { return .Some(1) }
+              return .Some(0)
+            },
+            .None => {},
+          }
+        },
+        .None => {},
+      }
+      match self.asFloat(a) {
+        .Some(fa) => {
+          match self.asFloat(b) {
+            .Some(fb) => {
+              if (fa < fb) { return .Some(-1) }
+              if (fa > fb) { return .Some(1) }
+              return .Some(0)
+            },
+            .None => {},
+          }
+        },
+        .None => {},
+      }
+    }
+    match self.asRawStr(a) {
+      .Some(sa) => {
+        match self.asRawStr(b) {
+          .Some(sb) => {
+            var n = sa.len < sb.len ? sa.len : sb.len
+            var i: usize = 0
+            while (i < n) {
+              if (sa[i] < sb[i]) { return .Some(-1) }
+              if (sa[i] > sb[i]) { return .Some(1) }
+              i = i + 1
+            }
+            if (sa.len < sb.len) { return .Some(-1) }
+            if (sa.len > sb.len) { return .Some(1) }
+            return .Some(0)
+          },
+          .None => {},
+        }
+      },
+      .None => {},
+    }
+    return .None
+  }
+
+  fn valContains(self: &Self, item: TVal, container: TVal) -> bool {
+    if (container.kind == .List) {
+      var i: usize = 0
+      while (i < container.len) {
+        if (self.valEq(item, *self.listPool.at(container.start + i))) {
+          return true
+        }
+        i = i + 1
+      }
+      return false
+    }
+    if (container.kind == .JsonNode && container.nodeId != JNONE) {
+      var k = self.ctx.kindOf(container.nodeId)
+      if (k == .Array) {
+        var n = self.ctx.arrLen(container.nodeId)
+        var i: usize = 0
+        while (i < n) {
+          var el = self.ctx.arrGet(container.nodeId, i)
+          if (self.valEq(item, tvJson(el))) {
+            return true
+          }
+          i = i + 1
+        }
+        return false
+      }
+      if (k == .Object) {
+        match self.asRawStr(item) {
+          .Some(key) => { return self.ctx.get(container.nodeId, key) != JNONE },
+          .None => { return false },
+        }
+      }
+    }
+    match self.asRawStr(container) {
+      .Some(hay) => {
+        match self.asRawStr(item) {
+          .Some(needle) => {
+            return match text.findStr(hay, needle, 0) {
+              .Some(_) => true,
+              .None => false,
+            }
+          },
+          .None => { return false },
+        }
+      },
+      .None => { return false },
+    }
+  }
+
+  fn evalAttr(self: &Self, base: TVal, attr: str) -> TVal {
+    if (base.kind == .LoopObj) {
+      if (text.eq(attr, "index")) { return tvInt(@cast<i64>(base.start + 1)) }
+      if (text.eq(attr, "index0")) { return tvInt(@cast<i64>(base.start)) }
+      if (text.eq(attr, "first")) { return tvBool(base.start == 0) }
+      if (text.eq(attr, "last")) { return tvBool(base.start + 1 == base.len) }
+      if (text.eq(attr, "length")) { return tvInt(@cast<i64>(base.len)) }
+      if (text.eq(attr, "revindex")) { return tvInt(@cast<i64>(base.len - base.start)) }
+      if (text.eq(attr, "revindex0")) { return tvInt(@cast<i64>(base.len - base.start - 1)) }
+      return tvUndef()
+    }
+    if (base.kind == .JsonNode && base.nodeId != JNONE && self.ctx.kindOf(base.nodeId) == .Object) {
+      var child = self.ctx.get(base.nodeId, attr)
+      if (child != JNONE) {
+        return tvJson(child)
+      }
+    }
+    return tvUndef()
+  }
+
+  fn evalIndex(self: &Self, base: TVal, key: TVal) -> TVal {
+    match self.asRawStr(key) {
+      .Some(attr) => { return self.evalAttr(base, attr) },
+      .None => {},
+    }
+    match self.asInt(key) {
+      .Some(idxRaw) => {
+        if (base.kind == .List) {
+          var lenI = @cast<i64>(base.len)
+          var idx = idxRaw < 0 ? lenI + idxRaw : idxRaw
+          if (idx >= 0 && idx < lenI) {
+            return *self.listPool.at(base.start + @cast<usize>(idx))
+          }
+          return tvUndef()
+        }
+        if (base.kind == .JsonNode && base.nodeId != JNONE && self.ctx.kindOf(base.nodeId) == .Array) {
+          var lenI = @cast<i64>(self.ctx.arrLen(base.nodeId))
+          var idx = idxRaw < 0 ? lenI + idxRaw : idxRaw
+          if (idx >= 0 && idx < lenI) {
+            return tvJson(self.ctx.arrGet(base.nodeId, @cast<usize>(idx)))
+          }
+          return tvUndef()
+        }
+      },
+      .None => {},
+    }
+    return tvUndef()
+  }
+
+  fn evalStmtList(self: &mut Self, headId: u32) -> Result<bool, Error> {
+    var cur = headId
+    while (cur != AST_NONE) {
+      var node = *self.tpl.nodes.at(@cast<usize>(cur))
+      if (node.kind == .Text) {
+        var bytes = self.tpl.pool.asBytes()
+        try bufPushStr(self.alloc, &mut self.out, bytes[node.strStart..node.strStart + node.strLen])
+      } else if (node.kind == .Print) {
+        var val = try self.evalExpr(node.a)
+        try self.writeValOutput(val, node.line)
+      } else if (node.kind == .If) {
+        var cond = try self.evalExpr(node.a)
+        if (self.isTruthy(cond)) {
+          try self.evalStmtList(node.b)
+        } else if (node.c != AST_NONE) {
+          try self.evalStmtList(node.c)
+        }
+      } else if (node.kind == .For) {
+        var iterVal = try self.evalExpr(node.a)
+        if (iterVal.kind == .Undefined) {
+          return .Err(tplErrLine(self.alloc, "Cannot iterate over undefined value", node.line))
+        }
+        var count: usize = 0
+        var isList = false
+        var isJsonArr = false
+        if (iterVal.kind == .List) {
+          isList = true
+          count = iterVal.len
+        } else if (iterVal.kind == .JsonNode && iterVal.nodeId != JNONE && self.ctx.kindOf(iterVal.nodeId) == .Array) {
+          isJsonArr = true
+          count = self.ctx.arrLen(iterVal.nodeId)
+        } else if (self.isNullVal(iterVal)) {
+          count = 0
+        } else {
+          return .Err(tplErrLine(self.alloc, "Value is not iterable", node.line))
+        }
+
+        if (count == 0) {
+          if (node.c != AST_NONE) {
+            try self.evalStmtList(node.c)
+          }
+        } else {
+          var varNameBytes = self.tpl.pool.asBytes()
+          var varName = varNameBytes[node.strStart..node.strStart + node.strLen]
+          var varNameStart = try pushPoolStr(self.alloc, &mut self.strPool, varName)
+          var loopNameStart = try pushPoolStr(self.alloc, &mut self.strPool, "loop")
+          var savedLocals = self.locals.len()
+          var i: usize = 0
+          while (i < count) {
+            var elem = tvNull()
+            if (isList) {
+              elem = *self.listPool.at(iterVal.start + i)
+            } else if (isJsonArr) {
+              elem = tvJson(self.ctx.arrGet(iterVal.nodeId, i))
+            }
+            self.locals.truncate(savedLocals)
+            try self.pushLocal(varNameStart, varName.len, elem)
+            try self.pushLocal(loopNameStart, 4, tvLoop(i, count))
+            try self.evalStmtList(node.b)
+            i = i + 1
+          }
+          self.locals.truncate(savedLocals)
+        }
+      } else if (node.kind == .Set) {
+        var val = try self.evalExpr(node.a)
+        var nameBytes = self.tpl.pool.asBytes()
+        var name = nameBytes[node.strStart..node.strStart + node.strLen]
+        try self.setLocalOrPush(name, val)
+      } else {
+        return .Err(tplErrLine(self.alloc, "Invalid statement node", node.line))
+      }
+      cur = node.next
+    }
+    return .Ok(true)
+  }
+
+  fn collectArgs(self: &mut Self, headId: u32, posVals: &mut Vec<TVal>, kwNames: &mut Vec<usize>, kwLens: &mut Vec<usize>, kwVals: &mut Vec<TVal>) -> Result<bool, Error> {
+    var cur = headId
+    while (cur != AST_NONE) {
+      var argNode = *self.tpl.nodes.at(@cast<usize>(cur))
+      var val = try self.evalExpr(argNode.a)
+      if (argNode.strLen > 0) {
+        match kwNames.push(argNode.strStart) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(self.alloc)) } }
+        match kwLens.push(argNode.strLen) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(self.alloc)) } }
+        match kwVals.push(val) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(self.alloc)) } }
+      } else {
+        match posVals.push(val) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(self.alloc)) } }
+      }
+      cur = argNode.next
+    }
+    return .Ok(true)
+  }
+
+  fn findKwarg(self: &Self, kwNames: &[usize], kwLens: &[usize], kwVals: &[TVal], name: str) -> Option<TVal> {
+    var i: usize = 0
+    while (i < kwNames.len) {
+      if (text.eq(self.tplStr(kwNames[i], kwLens[i]), name)) {
+        return .Some(kwVals[i])
+      }
+      i = i + 1
+    }
+    return .None
+  }
+
+  fn evalCall(self: &mut Self, node: AstNode) -> Result<TVal, Error> {
+    var callee = *self.tpl.nodes.at(@cast<usize>(node.a))
+    if (callee.kind != .Ident) {
+      return .Err(tplErrLine(self.alloc, "Only named function calls are supported", node.line))
+    }
+    var fnNameBytes = self.tpl.pool.asBytes()
+    var fnName = fnNameBytes[callee.strStart..callee.strStart + callee.strLen]
+
+    var posVals = Vec<TVal>.new(self.alloc)
+    var kwNames = Vec<usize>.new(self.alloc)
+    var kwLens = Vec<usize>.new(self.alloc)
+    var kwVals = Vec<TVal>.new(self.alloc)
+    try self.collectArgs(node.b, &mut posVals, &mut kwNames, &mut kwLens, &mut kwVals)
+
+    if (text.eq(fnName, "vite")) {
+      // Matches upstream `laravel::view::vite` when `public/build/manifest.json` is absent.
+      var s = "<!-- Vite manifest not found -->"
+      var start = try pushPoolStr(self.alloc, &mut self.strPool, s)
+      return .Ok(tvSafeStr(start, s.len))
+    }
+    if (text.eq(fnName, "vite_react_refresh")) {
+      return .Ok(tvSafeStr(0, 0))
+    }
+    if (text.eq(fnName, "url")) {
+      if (posVals.len() < 1) {
+        return .Err(tplErrLine(self.alloc, "url() requires a path argument", node.line))
+      }
+      var pathBuf = ByteBuf.new(self.alloc)
+      try self.writeValPlain(*posVals.at(0), &mut pathBuf)
+      var path = pathBuf.asStr()
+      var start = self.strPool.len()
+      if (text.startsWith(path, "http://") || text.startsWith(path, "https://")) {
+        try bufPushStr(self.alloc, &mut self.strPool, path)
+      } else {
+        var base = self.appUrl
+        while (base.len > 0 && base[base.len - 1] == '/') {
+          base = base[..base.len - 1]
+        }
+        try bufPushStr(self.alloc, &mut self.strPool, base)
+        if (path.len == 0 || path[0] != '/') {
+          try bufPush(self.alloc, &mut self.strPool, '/')
+        }
+        try bufPushStr(self.alloc, &mut self.strPool, path)
+      }
+      return .Ok(tvStr(start, self.strPool.len() - start))
+    }
+    if (text.eq(fnName, "csrf_token")) {
+      var start = try pushPoolStr(self.alloc, &mut self.strPool, self.csrfToken)
+      return .Ok(tvStr(start, self.csrfToken.len))
+    }
+    if (text.eq(fnName, "csrf_field")) {
+      var start = self.strPool.len()
+      try bufPushStr(self.alloc, &mut self.strPool, "<input type=\"hidden\" name=\"_token\" value=\"")
+      match html.escapeInto(self.csrfToken, &mut self.strPool) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oomErr(self.alloc)) },
+      }
+      try bufPushStr(self.alloc, &mut self.strPool, "\">")
+      return .Ok(tvSafeStr(start, self.strPool.len() - start))
+    }
+    return .Err(tplErrLine(self.alloc, "Unknown template function", node.line))
+  }
+
+  fn evalFilter(self: &mut Self, node: AstNode) -> Result<TVal, Error> {
+    var input = try self.evalExpr(node.a)
+    var nameBytes = self.tpl.pool.asBytes()
+    var fname = nameBytes[node.strStart..node.strStart + node.strLen]
+
+    var posVals = Vec<TVal>.new(self.alloc)
+    var kwNames = Vec<usize>.new(self.alloc)
+    var kwLens = Vec<usize>.new(self.alloc)
+    var kwVals = Vec<TVal>.new(self.alloc)
+    try self.collectArgs(node.b, &mut posVals, &mut kwNames, &mut kwLens, &mut kwVals)
+
+    if (text.eq(fname, "default") || text.eq(fname, "d")) {
+      var checkBool = false
+      if (posVals.len() >= 2) {
+        checkBool = self.isTruthy(*posVals.at(1))
+      } else {
+        match self.findKwarg(kwNames.asSlice(), kwLens.asSlice(), kwVals.asSlice(), "boolean") {
+          .Some(bv) => { checkBool = self.isTruthy(bv) },
+          .None => {},
+        }
+      }
+      var useDefault = input.kind == .Undefined || (checkBool && !self.isTruthy(input)) || (!checkBool && self.isNullVal(input))
+      if (useDefault) {
+        if (posVals.len() >= 1) {
+          return .Ok(*posVals.at(0))
+        }
+        return .Ok(tvStr(0, 0))
+      }
+      return .Ok(input)
+    }
+
+    if (text.eq(fname, "escape") || text.eq(fname, "e")) {
+      if (input.kind == .SafeStr) { return .Ok(input) }
+      if (input.kind == .Undefined) {
+        return .Err(tplErrLine(self.alloc, "Undefined variable in escape filter", node.line))
+      }
+      var tmp = ByteBuf.new(self.alloc)
+      try self.writeValPlain(input, &mut tmp)
+      var start = self.strPool.len()
+      match html.escapeInto(tmp.asStr(), &mut self.strPool) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oomErr(self.alloc)) },
+      }
+      return .Ok(tvSafeStr(start, self.strPool.len() - start))
+    }
+
+    if (text.eq(fname, "safe") || text.eq(fname, "raw")) {
+      if (input.kind == .SafeStr) { return .Ok(input) }
+      if (input.kind == .Undefined) {
+        return .Err(tplErrLine(self.alloc, "Undefined variable in safe filter", node.line))
+      }
+      var tmp = ByteBuf.new(self.alloc)
+      try self.writeValPlain(input, &mut tmp)
+      var start = try pushPoolStr(self.alloc, &mut self.strPool, tmp.asStr())
+      return .Ok(tvSafeStr(start, tmp.len()))
+    }
+
+    if (text.eq(fname, "upper")) {
+      if (input.kind == .Undefined) {
+        return .Err(tplErrLine(self.alloc, "Undefined variable in upper filter", node.line))
+      }
+      var tmp = ByteBuf.new(self.alloc)
+      try self.writeValPlain(input, &mut tmp)
+      var s = tmp.asStr()
+      var start = self.strPool.len()
+      var i: usize = 0
+      while (i < s.len) {
+        try bufPush(self.alloc, &mut self.strPool, asciiUpperByte(s[i]))
+        i = i + 1
+      }
+      return .Ok(tvStr(start, self.strPool.len() - start))
+    }
+
+    if (text.eq(fname, "lower")) {
+      if (input.kind == .Undefined) {
+        return .Err(tplErrLine(self.alloc, "Undefined variable in lower filter", node.line))
+      }
+      var tmp = ByteBuf.new(self.alloc)
+      try self.writeValPlain(input, &mut tmp)
+      var s = tmp.asStr()
+      var start = self.strPool.len()
+      var i: usize = 0
+      while (i < s.len) {
+        try bufPush(self.alloc, &mut self.strPool, asciiLowerByte(s[i]))
+        i = i + 1
+      }
+      return .Ok(tvStr(start, self.strPool.len() - start))
+    }
+
+    if (text.eq(fname, "trim")) {
+      var tmp = ByteBuf.new(self.alloc)
+      try self.writeValPlain(input, &mut tmp)
+      var trimmed = text.trimAscii(tmp.asStr())
+      var start = try pushPoolStr(self.alloc, &mut self.strPool, trimmed)
+      return .Ok(tvStr(start, trimmed.len))
+    }
+
+    if (text.eq(fname, "length")) {
+      if (input.kind == .List) { return .Ok(tvInt(@cast<i64>(input.len))) }
+      if (input.kind == .Str || input.kind == .SafeStr) {
+        return .Ok(tvInt(@cast<i64>(countUtf8Chars(self.poolStr(input.start, input.len)))))
+      }
+      if (input.kind == .JsonNode && input.nodeId != JNONE) {
+        var k = self.ctx.kindOf(input.nodeId)
+        if (k == .Array) { return .Ok(tvInt(@cast<i64>(self.ctx.arrLen(input.nodeId)))) }
+        if (k == .Object) { return .Ok(tvInt(@cast<i64>(self.ctx.objLen(input.nodeId)))) }
+        if (k == .Str) {
+          return .Ok(tvInt(@cast<i64>(countUtf8Chars(self.ctx.nodeStr(input.nodeId)))))
+        }
+      }
+      return .Ok(tvInt(0))
+    }
+
+    if (text.eq(fname, "truncate")) {
+      var limit: usize = 255
+      if (posVals.len() >= 1) {
+        match self.asInt(*posVals.at(0)) {
+          .Some(n) => { limit = n < 0 ? 0 : @cast<usize>(n) },
+          .None => {},
+        }
+      }
+      var endMarker: str = "..."
+      var endBuf = ByteBuf.new(self.alloc)
+      if (posVals.len() >= 3) {
+        try self.writeValPlain(*posVals.at(2), &mut endBuf)
+        endMarker = endBuf.asStr()
+      } else {
+        match self.findKwarg(kwNames.asSlice(), kwLens.asSlice(), kwVals.asSlice(), "end") {
+          .Some(ev) => {
+            try self.writeValPlain(ev, &mut endBuf)
+            endMarker = endBuf.asStr()
+          },
+          .None => {},
+        }
+      }
+      var tmp = ByteBuf.new(self.alloc)
+      try self.writeValPlain(input, &mut tmp)
+      var s = tmp.asStr()
+      if (countUtf8Chars(s) <= limit) {
+        var start = try pushPoolStr(self.alloc, &mut self.strPool, s)
+        return .Ok(tvStr(start, s.len))
+      }
+      var endChars = countUtf8Chars(endMarker)
+      var keepChars = limit > endChars ? (limit - endChars) : 0
+      var cut = utf8ByteLenForChars(s, keepChars)
+      var start = self.strPool.len()
+      try bufPushStr(self.alloc, &mut self.strPool, s[..cut])
+      try bufPushStr(self.alloc, &mut self.strPool, endMarker)
+      return .Ok(tvStr(start, self.strPool.len() - start))
+    }
+
+    if (text.eq(fname, "js")) {
+      var jsonBuf = ByteBuf.new(self.alloc)
+      try self.writeValAsJson(input, &mut jsonBuf)
+      var start = self.strPool.len()
+      try writeJsEscapedJson(self.alloc, jsonBuf.asStr(), &mut self.strPool)
+      return .Ok(tvSafeStr(start, self.strPool.len() - start))
+    }
+
+    if (text.eq(fname, "date")) {
+      if (input.kind == .Undefined || self.isNullVal(input)) {
+        return .Ok(tvNull())
+      }
+      var fmtBuf = ByteBuf.new(self.alloc)
+      var fmt: str = "%B %-d, %Y"
+      if (posVals.len() >= 1) {
+        try self.writeValPlain(*posVals.at(0), &mut fmtBuf)
+        fmt = fmtBuf.asStr()
+      }
+      var year: i32 = 1970
+      var month: i32 = 1
+      var day: i32 = 1
+      var hour: i32 = 0
+      var min: i32 = 0
+      var sec: i32 = 0
+      var parsed = false
+
+      match self.asInt(input) {
+        .Some(secs) => {
+          var dayIdx = secs / 86400
+          var rem = @cast<i32>(secs % 86400)
+          if (rem < 0) {
+            dayIdx = dayIdx - 1
+            rem = rem + 86400
+          }
+          match Date.fromEpochDay(dayIdx) {
+            .Ok(d) => {
+              year = d.year()
+              month = d.month()
+              day = d.day()
+              hour = rem / 3600
+              min = (rem % 3600) / 60
+              sec = rem % 60
+              parsed = true
+            },
+            .Err(_) => {},
+          }
+        },
+        .None => {
+          match self.asRawStr(input) {
+            .Some(s) => {
+              match parseRfc3339(s) {
+                .Ok(ts) => {
+                  var dayIdx = ts.seconds / 86400
+                  var rem = @cast<i32>(ts.seconds % 86400)
+                  if (rem < 0) {
+                    dayIdx = dayIdx - 1
+                    rem = rem + 86400
+                  }
+                  match Date.fromEpochDay(dayIdx) {
+                    .Ok(d) => {
+                      year = d.year()
+                      month = d.month()
+                      day = d.day()
+                      hour = rem / 3600
+                      min = (rem % 3600) / 60
+                      sec = rem % 60
+                      parsed = true
+                    },
+                    .Err(_) => {},
+                  }
+                },
+                .Err(_) => {
+                  if (s.len >= 10) {
+                    match parseDate(s[..10]) {
+                      .Ok(d) => {
+                        year = d.year()
+                        month = d.month()
+                        day = d.day()
+                        parsed = true
+                      },
+                      .Err(_) => {},
+                    }
+                  }
+                },
+              }
+            },
+            .None => {},
+          }
+        },
+      }
+      if (!parsed) {
+        return .Err(tplErrLine(self.alloc, "Invalid date value in date filter", node.line))
+      }
+      var start = self.strPool.len()
+      try formatDateStrftime(self.alloc, &mut self.strPool, fmt, year, month, day, hour, min, sec)
+      return .Ok(tvStr(start, self.strPool.len() - start))
+    }
+
+    return .Err(tplErrLine(self.alloc, "Unknown template filter", node.line))
+  }
+
+  fn evalExpr(self: &mut Self, nodeId: u32) -> Result<TVal, Error> {
+    if (nodeId == AST_NONE) {
+      return .Ok(tvNull())
+    }
+    var node = *self.tpl.nodes.at(@cast<usize>(nodeId))
+    return match node.kind {
+      .LitNull => .Ok(tvNull()),
+      .LitBool => .Ok(tvBool(node.bval)),
+      .LitInt => .Ok(tvInt(node.ival)),
+      .LitFloat => .Ok(tvFloat(node.fval)),
+      .LitStr => {
+        var bytes = self.tpl.pool.asBytes()
+        var s = bytes[node.strStart..node.strStart + node.strLen]
+        var start = try pushPoolStr(self.alloc, &mut self.strPool, s)
+        return .Ok(tvStr(start, s.len))
+      },
+      .Ident => {
+        var bytes = self.tpl.pool.asBytes()
+        var name = bytes[node.strStart..node.strStart + node.strLen]
+        return self.lookupVar(name)
+      },
+      .Attr => {
+        var base = try self.evalExpr(node.a)
+        var bytes = self.tpl.pool.asBytes()
+        var attr = bytes[node.strStart..node.strStart + node.strLen]
+        return .Ok(self.evalAttr(base, attr))
+      },
+      .Index => {
+        var base = try self.evalExpr(node.a)
+        var key = try self.evalExpr(node.b)
+        return .Ok(self.evalIndex(base, key))
+      },
+      .Call => self.evalCall(node),
+      .Filter => self.evalFilter(node),
+      .List => {
+        var tmpVals = Vec<TVal>.new(self.alloc)
+        var cur = node.b
+        while (cur != AST_NONE) {
+          var argNode = *self.tpl.nodes.at(@cast<usize>(cur))
+          var val = try self.evalExpr(argNode.a)
+          match tmpVals.push(val) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(self.alloc)) } }
+          cur = argNode.next
+        }
+        var start = self.listPool.len()
+        var i: usize = 0
+        while (i < tmpVals.len()) {
+          match self.listPool.push(*tmpVals.at(i)) { .Ok(_) => {}, .Err(_) => { return .Err(oomErr(self.alloc)) } }
+          i = i + 1
+        }
+        return .Ok(tvList(start, tmpVals.len()))
+      },
+      .Unary => {
+        var v = try self.evalExpr(node.a)
+        if (node.op == .Not) {
+          return .Ok(tvBool(!self.isTruthy(v)))
+        }
+        if (node.op == .Neg) {
+          match self.asInt(v) {
+            .Some(iv) => { return .Ok(tvInt(-iv)) },
+            .None => {},
+          }
+          match self.asFloat(v) {
+            .Some(fv) => { return .Ok(tvFloat(-fv)) },
+            .None => { return .Err(tplErrLine(self.alloc, "Cannot negate non-number", node.line)) },
+          }
+        }
+        return .Ok(v)
+      },
+      .Binary => {
+        if (node.op == .And) {
+          var lv = try self.evalExpr(node.a)
+          if (!self.isTruthy(lv)) { return .Ok(lv) }
+          return self.evalExpr(node.b)
+        }
+        if (node.op == .Or) {
+          var lv = try self.evalExpr(node.a)
+          if (self.isTruthy(lv)) { return .Ok(lv) }
+          return self.evalExpr(node.b)
+        }
+        if (node.op == .IsTest || node.op == .IsNotTest) {
+          var lv = try self.evalExpr(node.a)
+          var bytes = self.tpl.pool.asBytes()
+          var testName = bytes[node.strStart..node.strStart + node.strLen]
+          var res = false
+          if (text.eq(testName, "defined")) { res = lv.kind != .Undefined }
+          else if (text.eq(testName, "undefined")) { res = lv.kind == .Undefined }
+          else if (text.eq(testName, "none")) { res = self.isNullVal(lv) }
+          else if (text.eq(testName, "true")) { res = lv.kind == .Bool && lv.bval }
+          else if (text.eq(testName, "false")) { res = lv.kind == .Bool && !lv.bval }
+          else if (text.eq(testName, "number")) { res = self.isNumber(lv) }
+          else if (text.eq(testName, "string")) {
+            res = match self.asRawStr(lv) { .Some(_) => true, .None => false }
+          } else {
+            return .Err(tplErrLine(self.alloc, "Unknown template test", node.line))
+          }
+          return .Ok(tvBool(node.op == .IsNotTest ? !res : res))
+        }
+
+        var lv = try self.evalExpr(node.a)
+        var rv = try self.evalExpr(node.b)
+        return match node.op {
+          .Eq => .Ok(tvBool(self.valEq(lv, rv))),
+          .Ne => .Ok(tvBool(!self.valEq(lv, rv))),
+          .Lt => match self.valCmp(lv, rv) { .Some(c) => .Ok(tvBool(c < 0)), .None => .Ok(tvBool(false)) },
+          .Le => match self.valCmp(lv, rv) { .Some(c) => .Ok(tvBool(c <= 0)), .None => .Ok(tvBool(false)) },
+          .Gt => match self.valCmp(lv, rv) { .Some(c) => .Ok(tvBool(c > 0)), .None => .Ok(tvBool(false)) },
+          .Ge => match self.valCmp(lv, rv) { .Some(c) => .Ok(tvBool(c >= 0)), .None => .Ok(tvBool(false)) },
+          .In => .Ok(tvBool(self.valContains(lv, rv))),
+          .NotIn => .Ok(tvBool(!self.valContains(lv, rv))),
+          .Concat => {
+            var tmp = ByteBuf.new(self.alloc)
+            try self.writeValPlain(lv, &mut tmp)
+            try self.writeValPlain(rv, &mut tmp)
+            var start = try pushPoolStr(self.alloc, &mut self.strPool, tmp.asStr())
+            return .Ok(tvStr(start, tmp.len()))
+          },
+          .Add => {
+            match self.asInt(lv) {
+              .Some(li) => {
+                match self.asInt(rv) {
+                  .Some(ri) => { return .Ok(tvInt(li + ri)) },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            match self.asFloat(lv) {
+              .Some(lf) => {
+                match self.asFloat(rv) {
+                  .Some(rf) => { return .Ok(tvFloat(lf + rf)) },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            return .Err(tplErrLine(self.alloc, "Invalid operands for '+'", node.line))
+          },
+          .Sub => {
+            match self.asInt(lv) {
+              .Some(li) => {
+                match self.asInt(rv) {
+                  .Some(ri) => { return .Ok(tvInt(li - ri)) },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            match self.asFloat(lv) {
+              .Some(lf) => {
+                match self.asFloat(rv) {
+                  .Some(rf) => { return .Ok(tvFloat(lf - rf)) },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            return .Err(tplErrLine(self.alloc, "Invalid operands for '-'", node.line))
+          },
+          .Mul => {
+            match self.asInt(lv) {
+              .Some(li) => {
+                match self.asInt(rv) {
+                  .Some(ri) => { return .Ok(tvInt(li * ri)) },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            match self.asFloat(lv) {
+              .Some(lf) => {
+                match self.asFloat(rv) {
+                  .Some(rf) => { return .Ok(tvFloat(lf * rf)) },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            return .Err(tplErrLine(self.alloc, "Invalid operands for '*'", node.line))
+          },
+          .Div => {
+            match self.asFloat(lv) {
+              .Some(lf) => {
+                match self.asFloat(rv) {
+                  .Some(rf) => {
+                    if (rf == 0.0) { return .Err(tplErrLine(self.alloc, "Division by zero", node.line)) }
+                    return .Ok(tvFloat(lf / rf))
+                  },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            return .Err(tplErrLine(self.alloc, "Invalid operands for '/'", node.line))
+          },
+          .IntDiv => {
+            match self.asInt(lv) {
+              .Some(li) => {
+                match self.asInt(rv) {
+                  .Some(ri) => {
+                    if (ri == 0) { return .Err(tplErrLine(self.alloc, "Division by zero", node.line)) }
+                    return .Ok(tvInt(li / ri))
+                  },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            return .Err(tplErrLine(self.alloc, "Invalid operands for '//'", node.line))
+          },
+          .Mod => {
+            match self.asInt(lv) {
+              .Some(li) => {
+                match self.asInt(rv) {
+                  .Some(ri) => {
+                    if (ri == 0) { return .Err(tplErrLine(self.alloc, "Modulo by zero", node.line)) }
+                    return .Ok(tvInt(li % ri))
+                  },
+                  .None => {},
+                }
+              },
+              .None => {},
+            }
+            return .Err(tplErrLine(self.alloc, "Invalid operands for '%'", node.line))
+          },
+          _ => .Err(tplErrLine(self.alloc, "Invalid binary operator", node.line)),
+        }
+      },
+      _ => .Err(tplErrLine(self.alloc, "Invalid expression node", node.line)),
+    }
+  }
+}
+
+// --- Public Engine ---
+pub owned struct TemplateEngine {
+  _sync: SyncAllocRef,
+  _cache: RwLock<StrMap<CompiledTemplate>>,
+  pub appName: ByteBuf,
+  pub appUrl: ByteBuf,
+}
+
+unsafe impl Send for TemplateEngine {}
+unsafe impl Sync for TemplateEngine {}
+
+impl TemplateEngine {
+  pub fn new(syncAlloc: SyncAllocRef) -> Self {
+    var a = syncAlloc.asAllocRef()
+    return TemplateEngine {
+      ._sync = syncAlloc,
+      ._cache = RwLock<StrMap<CompiledTemplate>>.new(StrMap<CompiledTemplate>.new(a)),
+      .appName = ByteBuf.new(a),
+      .appUrl = ByteBuf.new(a),
+    }
+  }
+
+  pub fn setGlobals(self: &mut Self, appName: str, appUrl: str) -> Result<bool, Error> {
+    var a = self._sync.asAllocRef()
+    self.appName = match ByteBuf.fromStr(a, appName) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oomErr(a)) },
+    }
+    self.appUrl = match ByteBuf.fromStr(a, appUrl) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oomErr(a)) },
+    }
+    return .Ok(true)
+  }
+
+  pub fn addTemplate(self: &Self, name: str, src: str) -> Result<bool, Error> {
+    var a = self._sync.asAllocRef()
+    var compiled = try compileTemplate(a, src)
+    var g = self._cache.write()
+    match g.getMut().insert(name, compiled) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(oomErr(a)) },
+    }
+    return .Ok(true)
+  }
+
+  pub fn addTemplateFile(self: &Self, name: str, path: str) -> Result<bool, Error> {
+    var a = self._sync.asAllocRef()
+    var content = match fs_basic.readFile(a, path) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(tplErr(a, "Failed to read template file")) },
+    }
+    return self.addTemplate(name, content.asStr())
+  }
+
+  pub fn hasTemplate(self: &Self, name: str) -> bool {
+    var g = self._cache.read()
+    return g.get().contains(name)
+  }
+
+  pub fn render(self: &Self, a: AllocRef, name: str, ctx: &JDoc) -> Result<ByteBuf, Error> {
+    var empty: &[str] = { .ptr = nullptr, .len = 0 }
+    return self.renderWithOptions(a, name, ctx, empty, "")
+  }
+
+  pub fn renderWithOptions(
+    self: &Self,
+    a: AllocRef,
+    name: str,
+    ctx: &JDoc,
+    safeKeys: &[str],
+    csrfToken: str,
+  ) -> Result<ByteBuf, Error> {
+    var g = self._cache.read()
+    var tpl = match g.get().get(name) {
+      .Some(t) => t,
+      .None => { return .Err(tplErr(a, "Template not found")) },
+    }
+    var outBuf = match ByteBuf.withCapacity(a, 512) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oomErr(a)) },
+    }
+    var ev = EvalCtx {
+      .alloc = a,
+      .tpl = tpl,
+      .ctx = ctx,
+      .safeKeys = safeKeys,
+      .appName = self.appName.asStr(),
+      .appUrl = self.appUrl.asStr(),
+      .csrfToken = csrfToken,
+      .strPool = ByteBuf.new(a),
+      .listPool = Vec<TVal>.new(a),
+      .locals = Vec<LocalBinding>.new(a),
+      .out = outBuf,
+    }
+    try ev.evalStmtList(tpl.root)
+    return .Ok(ev.out)
+  }
+}

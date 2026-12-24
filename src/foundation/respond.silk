@@ -1,0 +1,173 @@
+// What handlers use to reach services and answer requests.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+import std.text
+import cache { CacheRepository }
+import core.context { Context }
+import core.error { Error }
+import core.html { escapeInto }
+import core.json { JDoc, JNONE }
+import core.json_builder { Json }
+import core.str { StrPair }
+import database { Connection, Database }
+import http { Request, Response }
+import routing { methodName, signPath }
+import session { sessionGetOwned, sessionTokenOwned }
+import validation { ValidationErrors, format422Json }
+import view { InertiaPage, InertiaRequest, RenderedView, renderInertia }
+import foundation.services { services }
+
+fn copy(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+/// This thread's database connection. Lock it for as long as it is used.
+pub fn connection(ctx: &Context) -> Result<Arc<Mutex<Connection>>, Error> {
+  var s = try services(ctx)
+  return s.db.get().connection()
+}
+
+pub fn cacheOf(ctx: &Context) -> Result<&CacheRepository, Error> {
+  var s = try services(ctx)
+  return .Ok(s.cache.get())
+}
+
+/// The path of a named route.
+pub fn route(req: &Request, ctx: &Context, name: str, params: &[StrPair]) -> Result<ByteBuf, Error> {
+  var s = try services(ctx)
+  return s.router.get().urlFor(req.alloc, name, params)
+}
+
+/// The full address of a named route.
+pub fn routeUrl(req: &Request, ctx: &Context, name: str, params: &[StrPair]) -> Result<ByteBuf, Error> {
+  var s = try services(ctx)
+  var origin = try req.origin(req.alloc)
+  return s.router.get().fullUrlFor(req.alloc, origin.asStr(), name, params)
+}
+
+/// A full address that the `signed` middleware accepts until `expiresAt`, in Unix seconds.
+pub fn signedRoute(req: &Request, ctx: &Context, name: str, params: &[StrPair], expiresAt: Option<u64>) -> Result<ByteBuf, Error> {
+  var a = req.alloc
+  var path = try route(req, ctx, name, params)
+  var origin = try req.origin(a)
+  return signPath(a, ctx.config().appKeyRaw.asStr(), origin.asStr(), path.asStr(), expiresAt)
+}
+
+/// Answers failed validation with a 422 and the messages of each field.
+pub fn invalid(a: AllocRef, errors: &ValidationErrors) -> Result<Response, Error> {
+  return Response.jsonOwned(a, 422, try format422Json(a, errors))
+}
+
+fn toResponse(a: AllocRef, page: RenderedView) -> Result<Response, Error> {
+  var headers = page.headers
+  var kind = page.contentType
+  var res = try Response.new(a, page.status, page.body)
+  if (kind.len() > 0) { _ = try res.setHeader("content-type", kind.asStr()) }
+  for (var i: usize = 0; i < headers.len(); i++) {
+    _ = try res.setHeader(headers.at(i).key.asStr(), headers.at(i).val.asStr())
+  }
+  return .Ok(res)
+}
+
+fn render(req: &Request, ctx: &Context, name: str, data: &JDoc, safe: &[str]) -> Result<ByteBuf, Error> {
+  var a = req.alloc
+  var s = try services(ctx)
+  var token = try sessionTokenOwned(a, req)
+  return s.views.get().renderWithOptions(a, name, data, safe, match &token { .Some(t) => t.asStr(), .None => "" })
+}
+
+/// Renders `resources/views/<name>.html`, with `/` written as `.` in the name.
+pub fn view(req: &Request, ctx: &Context, name: str, data: Json) -> Result<Response, Error> {
+  var doc = try data.finish()
+  var none: [0]str = {}
+  var html = try render(req, ctx, name, &doc, none[..0])
+  return toResponse(req.alloc, try RenderedView.html(req.alloc, 200, html))
+}
+
+/// Renders a view and puts the result in the variable `content` of `layout`, which sees the same data.
+pub fn viewIn(req: &Request, ctx: &Context, layout: str, name: str, data: Json) -> Result<Response, Error> {
+  var a = req.alloc
+  var doc = try data.finish()
+  var none: [0]str = {}
+  var inner = try render(req, ctx, name, &doc, none[..0])
+  match doc.objSetStr(doc.rootId(), "content", inner.asStr()) {
+    .Ok(_) => {},
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  var safe: [1]str = { "content" }
+  var html = try render(req, ctx, layout, &doc, safe[..])
+  return toResponse(a, try RenderedView.html(a, 200, html))
+}
+
+/// `inertia` with a status other than 200, such as an error page.
+pub fn inertiaStatus(req: &Request, ctx: &Context, status: u16, component: str, title: str, props: Json) -> Result<Response, Error> {
+  var a = req.alloc
+  var cfg = ctx.config()
+  var own = try props.finish()
+
+  var all = Json.object(a)
+  all.beginObject("errors")
+  all.end()
+  all.string("name", cfg.appName.asStr())
+  var flashed = try sessionGetOwned(a, req, "status")
+  all.optional("status", match &flashed { .Some(s) => .Some(s.asStr()), .None => .None })
+  var tag = try copy(a, "<title data-inertia=\"title\">")
+  if let .Err(e) = escapeInto(title, &mut tag) { return .Err(Error.fromAlloc(a, e)) }
+  if let .Err(e) = tag.pushStr("</title>") { return .Err(Error.fromAlloc(a, e)) }
+  all.beginArray("head")
+  all.string("", tag.asStr())
+  all.end()
+  var doc = try all.finish()
+  var ownRoot = own.rootId()
+  for (var i: usize = 0; ownRoot != JNONE && i < own.objLen(ownRoot); i++) {
+    match own.objEntry(ownRoot, i) {
+      .Some(entry) => {
+        var id = match doc.copyNodeFrom(&own, entry.val) { .Ok(v) => v, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+        if let .Err(e) = doc.objSet(doc.rootId(), entry.key, id) { return .Err(Error.fromAlloc(a, e)) }
+      },
+      .None => {},
+    }
+  }
+
+  var url = try copy(a, req.path.asStr())
+  if (req.query.len() > 0) {
+    if let .Err(e) = url.push('?') { return .Err(Error.fromAlloc(a, e)) }
+    if let .Err(e) = url.pushStr(req.query.asStr()) { return .Err(Error.fromAlloc(a, e)) }
+  }
+  var shared = Vec<ByteBuf>.new(a)
+  var names: [4]str = { "errors", "name", "status", "head" }
+  for (var i: usize = 0; i < 4; i++) {
+    if let .Err(e) = shared.push(try copy(a, names[i])) { return .Err(Error.fromAlloc(a, e)) }
+  }
+  var page: InertiaPage = {
+    .component = try copy(a, component),
+    .props = doc,
+    .url = url,
+    .version = try copy(a, cfg.inertiaVersion.asStr()),
+    .sharedProps = shared,
+  }
+  var origin = try req.origin(a)
+  var visit: InertiaRequest = {
+    .method = methodName(req.method),
+    .origin = origin.asStr(),
+    .isInertia = match req.header("x-inertia") { .Some(v) => text.eqIgnoreAsciiCase(v, "true"), .None => false },
+    .version = req.header("x-inertia-version"),
+    .partialComponent = req.header("x-inertia-partial-component"),
+    .partialData = req.header("x-inertia-partial-data"),
+    .partialExcept = req.header("x-inertia-partial-except"),
+  }
+  var s = try services(ctx)
+  return toResponse(a, try renderInertia(a, &visit, s.views.get(), &page, "app", status))
+}
+
+/// Answers with an Inertia page. The first visit renders the view `app`, later ones send JSON.
+/// Every page also gets the props `errors`, `name`, `status` (flashed to the session) and `head`.
+pub fn inertia(req: &Request, ctx: &Context, component: str, title: str, props: Json) -> Result<Response, Error> {
+  return inertiaStatus(req, ctx, 200, component, title, props)
+}

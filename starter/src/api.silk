@@ -1,0 +1,175 @@
+// The JSON API, under /api.
+import std.text
+import laravel {
+  Checked, Context, Error, Field, Json, QueryBuilder, Request, Response, Routes,
+  check, connection, getRequestAuthUser, invalid, paginate, rowToJDoc, rowsToJDoc, timestamp,
+}
+import articles
+
+const ARTICLE: [4]Field = {
+  { .name = "slug", .rules = "required|string|alpha_dash|min:3|max:80" },
+  { .name = "title", .rules = "required|string|min:3|max:120" },
+  { .name = "tag", .rules = "required|string|alpha_dash|max:40" },
+  { .name = "body", .rules = "required|string|max:20000" },
+}
+
+fn idOf(req: &Request) -> Result<i64, Error> {
+  var id: Option<i64> = match req.param("id") { .Some(s) => text.parseI64(s), .None => .None }
+  return match id {
+    .Some(v) => .Ok(v),
+    .None => .Err(Error.notFound(req.alloc, "Article not found.")),
+  }
+}
+
+/// GET /api/articles?q=&tag=&page=&per_page=
+fn index(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var q = try articles.list(a)
+  if let .Some(tag) = req.queryParam("tag") { _ = try q.whereEqStr("articles.tag", tag) }
+  if let .Some(words) = req.queryParam("q") {
+    var columns: [2]str = { "articles.title", "articles.body" }
+    _ = try q.whereOrContains(columns[..], words)
+  }
+  var page: u64 = 1
+  if let .Some(s) = req.queryParam("page") { page = match text.parseU64(s) { .Some(n) => n, .None => 1 } }
+  var size: u64 = 15
+  if let .Some(s) = req.queryParam("per_page") { size = match text.parseU64(s) { .Some(n) => n, .None => 15 } }
+  if (size < 1) { size = 1 }
+  if (size > 50) { size = 50 }
+
+  var url = try req.url(a)
+  var db = try connection(ctx)
+  var guard = db.get().lock()
+  var found = try paginate(a, &q, guard.getMut(), url.asStr(), page, size)
+  return Response.jsonOwned(a, 200, try found.toJson(a))
+}
+
+/// One article with its comments.
+fn article(req: &Request, ctx: &Context, id: i64, status: u16) -> Result<Response, Error> {
+  var a = req.alloc
+  var db = try connection(ctx)
+  var guard = db.get().lock()
+  var row = try articles.byId(a, guard.getMut(), id)
+  var doc = try rowToJDoc(a, &row)
+  var rows = try articles.comments(a, guard.getMut(), id)
+  var comments = try rowsToJDoc(a, rows.asSlice())
+  var out = Json.object(a)
+  out.value("article", &doc)
+  out.value("comments", &comments)
+  return Response.json(a, status, out)
+}
+
+fn show(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  return article(req, ctx, try idOf(req), 200)
+}
+
+fn fill(q: &mut QueryBuilder, form: &Checked) -> Result<bool, Error> {
+  for (var i: usize = 0; i < ARTICLE[..].len; i++) {
+    _ = try q.setStr(ARTICLE[i].name, form.string(ARTICLE[i].name))
+  }
+  return .Ok(true)
+}
+
+fn store(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var form = try check(req, ARTICLE[..])
+  var user = match getRequestAuthUser(req) {
+    .Some(u) => u.id,
+    .None => { return .Err(Error.unauthorized(a, "Unauthenticated.")) },
+  }
+  var id: i64 = 0
+  {
+    var db = try connection(ctx)
+    var guard = db.get().lock()
+    if (try articles.slugTaken(a, guard.getMut(), form.string("slug"), 0)) {
+      _ = try form.errors.add(a, "slug", "The slug has already been taken.")
+    }
+    if (form.failed()) return invalid(a, &form.errors)
+    var now = try timestamp(a, ctx.nowSecs)
+    var row = try QueryBuilder.table(a, "articles")
+    _ = try row.setI64("user_id", user)
+    _ = try fill(&mut row, &form)
+    _ = try row.setStr("created_at", now.asStr())
+    _ = try row.setStr("updated_at", now.asStr())
+    _ = try row.insert(a, guard.getMut())
+    id = guard.getMut().lastInsertRowId()
+  }
+  return article(req, ctx, id, 201)
+}
+
+/// Finds an article that the user of the token may change.
+fn ownArticle(req: &Request, ctx: &Context) -> Result<i64, Error> {
+  var a = req.alloc
+  var id = try idOf(req)
+  var user = match getRequestAuthUser(req) {
+    .Some(u) => u.id,
+    .None => { return .Err(Error.unauthorized(a, "Unauthenticated.")) },
+  }
+  var db = try connection(ctx)
+  var guard = db.get().lock()
+  var q = try QueryBuilder.table(a, "articles")
+  _ = try q.whereEqI64("id", id)
+  var row = match try q.first(a, guard.getMut()) {
+    .Some(r) => r,
+    .None => { return .Err(Error.notFound(a, "Article not found.")) },
+  }
+  var owner = match row.getI64("user_id") { .Some(v) => v, .None => 0 }
+  if (owner != user) return .Err(Error.forbidden(a, "This article belongs to someone else."))
+  return .Ok(id)
+}
+
+fn update(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var id = try ownArticle(req, ctx)
+  var form = try check(req, ARTICLE[..])
+  {
+    var db = try connection(ctx)
+    var guard = db.get().lock()
+    if (try articles.slugTaken(a, guard.getMut(), form.string("slug"), id)) {
+      _ = try form.errors.add(a, "slug", "The slug has already been taken.")
+    }
+    if (form.failed()) return invalid(a, &form.errors)
+    var now = try timestamp(a, ctx.nowSecs)
+    var row = try QueryBuilder.table(a, "articles")
+    _ = try row.whereEqI64("id", id)
+    _ = try fill(&mut row, &form)
+    _ = try row.setStr("updated_at", now.asStr())
+    _ = try row.update(a, guard.getMut())
+  }
+  return article(req, ctx, id, 200)
+}
+
+fn destroy(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var id = try ownArticle(req, ctx)
+  var db = try connection(ctx)
+  var guard = db.get().lock()
+  var q = try QueryBuilder.table(a, "articles")
+  _ = try q.whereEqI64("id", id)
+  _ = try q.delete(a, guard.getMut())
+  return Response.empty(a, 204)
+}
+
+fn me(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  var out = Json.object(req.alloc)
+  if let .Some(user) = getRequestAuthUser(req) {
+    out.integer("id", user.id)
+    out.string("name", user.name.asStr())
+    out.string("email", user.email.asStr())
+  }
+  return Response.json(req.alloc, 200, out)
+}
+
+pub fn routes(r: &mut Routes) -> Result<bool, Error> {
+  _ = try r.get("/articles", "api.articles.index", index)
+  _ = try r.get("/articles/{id}", "api.articles.show", show)
+
+  var signedIn: [1]str = { "auth" }
+  _ = try r.group("", signedIn[..])
+  _ = try r.get("/me", "api.me", me)
+  _ = try r.post("/articles", "api.articles.store", store)
+  _ = try r.put("/articles/{id}", "api.articles.update", update)
+  _ = try r.delete("/articles/{id}", "api.articles.destroy", destroy)
+  return r.end()
+}

@@ -1,0 +1,332 @@
+// The command line of an application.
+import std.cli as cli
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.base64 as b64
+import std.env as process
+import std.fs.basic as files
+import std.fs.host { chmod, exists }
+import std.io
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.system { SystemAllocator }
+import std.net { Endpoint, IpAddress }
+import std.random
+import std.text
+import std.thread { availableParallelism }
+import core { Config, Error }
+import foundation.app { App, boot, bootWith, openDatabase, readConfig }
+import foundation.migrations { dropAllTables, migrate, pending }
+import routing { methodName }
+
+struct ServeArgs {
+  pub host: str,
+  pub port: u16,
+  pub workers: u16,
+}
+
+const SERVE: cli.CliSpec<ServeArgs> = cli.builder<ServeArgs>("serve", "Start the HTTP server")
+|> cli.opt(.host, {
+  .longName = "host",
+  .help = "IP address to listen on. Use 0.0.0.0 for every interface",
+  .valueName = "IP",
+  .defaultStr = "127.0.0.1",
+})
+|> cli.opt(.port, {
+  .longName = "port",
+  .shortChar = 'p',
+  .help = "Port to listen on",
+  .valueName = "PORT",
+  .defaultStr = "8000",
+})
+|> cli.opt(.workers, {
+  .longName = "workers",
+  .shortChar = 'w',
+  .help = "Threads that answer requests. 0 is one per CPU",
+  .valueName = "N",
+  .defaultStr = "0",
+})
+|> cli.build()
+
+const HELP: str =
+"Usage: <app> <command> [options]\n"
+"\n"
+"Commands:\n"
+"  serve            Start the HTTP server (--host, --port, --workers)\n"
+"  migrate          Run the migrations that haven't run yet (--seed)\n"
+"  migrate:status   List the migrations and whether they ran\n"
+"  migrate:fresh    Drop every table, then migrate (--seed, --force)\n"
+"  db:seed          Fill the database with example data (--force)\n"
+"  route:list       List the routes\n"
+"  key:generate     Write a new APP_KEY to .env (--force, --show)\n"
+"\n"
+"The application directory holds .env and resources/. It is the current directory\n"
+"unless APP_BASE_PATH names another."
+
+owned struct Console {
+  sync: SyncAllocRef,
+  a: AllocRef,
+  app: App,
+  base: ByteBuf,
+}
+
+fn hasFlag(args: &[str], name: str) -> bool {
+  for (var i: usize = 0; i < args.len; i++) {
+    if (text.eq(args[i], name)) return true
+  }
+  return false
+}
+
+fn refuse(a: AllocRef, what: str) -> Error { return Error.badRequest(a, what) }
+
+/// Rejects options that a command doesn't have, so a typo never runs it by accident.
+fn only(a: AllocRef, args: &[str], allowed: &[str]) -> Result<bool, Error> {
+  for (var i: usize = 0; i < args.len; i++) {
+    if (!hasFlag(allowed, args[i])) {
+      var msg = ByteBuf.new(a)
+      _ = msg.pushStr("unknown option '")
+      _ = msg.pushStr(args[i])
+      _ = msg.push('\'')
+      return .Err(refuse(a, msg.asStr()))
+    }
+  }
+  return .Ok(true)
+}
+
+impl Console {
+  fn config(self: &Self) -> Result<Config, Error> {
+    return readConfig(self.a, &self.app, self.base.asStr())
+  }
+
+  fn serve(self: &Self, args: &[str]) -> Result<bool, Error> {
+    if (hasFlag(args, "--help") || hasFlag(args, "-h")) {
+      io.println(cli.helpText<ServeArgs>(SERVE))
+      return .Ok(true)
+    }
+    var opts = match cli.parse<ServeArgs>(SERVE, args) {
+      .Ok(v) => v,
+      .Err(_) => { return .Err(refuse(self.a, "invalid options. See serve --help")) },
+    }
+    var ip = match IpAddress.parse(opts.host) {
+      .Ok(v) => v,
+      .Err(_) => { return .Err(refuse(self.a, "--host must be an IP address")) },
+    }
+    var app = try boot(self.sync, &self.app, self.base.asStr())
+    var workers = opts.workers == 0 ? availableParallelism() : @cast<usize>(opts.workers)
+    return app.serve(Endpoint.new(ip, opts.port), workers)
+  }
+
+  fn guardProduction(self: &Self, cfg: &Config, args: &[str]) -> Result<bool, Error> {
+    if (cfg.isProduction() && !hasFlag(args, "--force")) {
+      return .Err(refuse(self.a, "APP_ENV is production. Pass --force to run this anyway"))
+    }
+    return .Ok(true)
+  }
+
+  fn migrate(self: &Self, args: &[str], fresh: bool) -> Result<bool, Error> {
+    var allowed: [2]str = { "--force", "--seed" }
+    _ = try only(self.a, args, allowed[..])
+    var cfg = try self.config()
+    if (fresh) { _ = try self.guardProduction(&cfg, args) }
+    var seed = hasFlag(args, "--seed")
+    if (seed) { _ = try self.guardProduction(&cfg, args) }
+    var db = try openDatabase(self.sync, &cfg, self.base.asStr())
+    {
+      var conn = try db.connection()
+      var guard = conn.get().lock()
+      if (fresh) { _ = try dropAllTables(self.a, guard.getMut()) }
+      var ran = try migrate(self.a, guard.getMut(), self.app.migrations)
+      if (ran.len() == 0) { io.println("Nothing to migrate.") }
+      for (var i: usize = 0; i < ran.len(); i++) {
+        io.print("Migrated ")
+        io.println(*ran.at(i))
+      }
+    }
+    return seed ? self.runSeeder(&cfg) : .Ok(true)
+  }
+
+  fn status(self: &Self, args: &[str]) -> Result<bool, Error> {
+    var none: [0]str = {}
+    _ = try only(self.a, args, none[..0])
+    var cfg = try self.config()
+    var db = try openDatabase(self.sync, &cfg, self.base.asStr())
+    var conn = try db.connection()
+    var guard = conn.get().lock()
+    var waiting = try pending(self.a, guard.getMut(), self.app.migrations)
+    for (var i: usize = 0; i < self.app.migrations.len; i++) {
+      var name = self.app.migrations[i].name
+      io.print(hasFlag(waiting.asSlice(), name) ? "Pending  " : "Ran      ")
+      io.println(name)
+    }
+    return .Ok(true)
+  }
+
+  fn seed(self: &Self, args: &[str]) -> Result<bool, Error> {
+    var allowed: [1]str = { "--force" }
+    _ = try only(self.a, args, allowed[..])
+    var cfg = try self.config()
+    _ = try self.guardProduction(&cfg, args)
+    return self.runSeeder(&cfg)
+  }
+
+  fn runSeeder(self: &Self, cfg: &Config) -> Result<bool, Error> {
+    var f = match self.app.seed {
+      .Some(v) => v,
+      .None => { return .Err(refuse(self.a, "this application has no seeder")) },
+    }
+    var db = try openDatabase(self.sync, cfg, self.base.asStr())
+    var conn = try db.connection()
+    var guard = conn.get().lock()
+    {
+      var tx = try guard.getMut().beginTx()
+      _ = try f(self.a, tx.onMut())
+      _ = try tx.commit()
+    }
+    io.println("Database seeded.")
+    return .Ok(true)
+  }
+
+  fn routes(self: &Self, args: &[str]) -> Result<bool, Error> {
+    var none: [0]str = {}
+    _ = try only(self.a, args, none[..0])
+    // Listing routes needs no real key or database.
+    var cfg = try self.config()
+    cfg.dbPath = try self.copy(":memory:")
+    cfg.appKeyRaw = try self.copy("00000000000000000000000000000000")
+    var app = try bootWith(self.sync, &self.app, self.base.asStr(), cfg)
+    var router = app.kernel.get().router.clone()
+    var all = router.get().routes.asSlice()
+    var width: usize = 0
+    for (var i: usize = 0; i < all.len; i++) {
+      if (all[i].pattern.len() > width) { width = all[i].pattern.len() }
+    }
+    for (var i: usize = 0; i < all.len; i++) {
+      var line = ByteBuf.new(self.a)
+      _ = line.pushStr(methodName(all[i].method))
+      while (line.len() < 9) _ = line.push(' ')
+      _ = line.pushStr(all[i].pattern.asStr())
+      while (line.len() < 11 + width) _ = line.push(' ')
+      _ = line.pushStr(all[i].name.asStr())
+      var names = all[i].middlewareNames.asSlice()
+      for (var k: usize = 0; k < names.len; k++) {
+        _ = line.pushStr(k == 0 ? "  [" : " ")
+        _ = line.pushStr(names[k].asStr())
+      }
+      if (names.len > 0) { _ = line.push(']') }
+      io.println(line.asStr())
+    }
+    return .Ok(true)
+  }
+
+  fn copy(self: &Self, s: str) -> Result<ByteBuf, Error> {
+    return match ByteBuf.fromStr(self.a, s) {
+      .Ok(b) => .Ok(b),
+      .Err(e) => .Err(Error.fromAlloc(self.a, e)),
+    }
+  }
+
+  fn generateKey(self: &Self, args: &[str]) -> Result<bool, Error> {
+    var allowed: [2]str = { "--force", "--show" }
+    _ = try only(self.a, args, allowed[..])
+    var key: [32]u8 = {}
+    if let .Err(_) = random.fillBytes(key[..]) {
+      return .Err(Error.internal(self.a, "the system gave no random bytes"))
+    }
+    var encoded: [44]u8 = {}
+    _ = b64.encode(key[..], encoded[..], .Standard)
+    var line = try self.copy("APP_KEY=base64:")
+    _ = line.pushStr(unsafe { @cast<str>(encoded[..]) })
+    if (hasFlag(args, "--show")) {
+      io.println(line.asStr()[8..])
+      return .Ok(true)
+    }
+
+    var path = try self.copy(self.base.asStr())
+    _ = path.pushStr("/.env")
+    var before = ByteBuf.new(self.a)
+    if (exists(self.a, path.asStr())) {
+      before = match files.readFile(self.a, path.asStr()) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(Error.internal(self.a, "the .env file can't be read")) },
+      }
+    }
+    var after = ByteBuf.new(self.a)
+    var source = before.asStr()
+    var written = false
+    var at: usize = 0
+    while (at < source.len) {
+      var end = match text.findByte(source, '\n', at) { .Some(p) => p, .None => source.len }
+      var old = source[at..end]
+      at = end + 1
+      if (text.startsWith(old, "APP_KEY=")) {
+        if (text.trimAscii(old[8..]).len > 0 && !hasFlag(args, "--force")) {
+          return .Err(refuse(self.a, "APP_KEY is already set. A new key signs everyone out and makes encrypted data unreadable. Pass --force to replace it"))
+        }
+        if (written) continue
+        old = line.asStr()
+        written = true
+      }
+      if let .Err(e) = after.pushStr(old) { return .Err(Error.fromAlloc(self.a, e)) }
+      if let .Err(e) = after.push('\n') { return .Err(Error.fromAlloc(self.a, e)) }
+    }
+    if (!written) {
+      if let .Err(e) = after.pushStr(line.asStr()) { return .Err(Error.fromAlloc(self.a, e)) }
+      if let .Err(e) = after.push('\n') { return .Err(Error.fromAlloc(self.a, e)) }
+    }
+    // The file holds a secret, so nobody else may read it, not even while it is written.
+    var hidden = match files.writeFile(self.a, path.asStr(), before.asBytes()) {
+      .Ok(_) => match chmod(self.a, path.asStr(), 0o600) { .Ok(_) => true, .Err(_) => false },
+      .Err(_) => false,
+    }
+    if (!hidden) return .Err(Error.internal(self.a, "the .env file can't be written"))
+    if let .Err(_) = files.writeFile(self.a, path.asStr(), after.asBytes()) {
+      return .Err(Error.internal(self.a, "the .env file can't be written"))
+    }
+    io.println("APP_KEY written to .env")
+    return .Ok(true)
+  }
+
+  fn dispatch(self: &Self, command: str, args: &[str]) -> Result<bool, Error> {
+    if (text.eq(command, "serve")) return self.serve(args)
+    if (text.eq(command, "migrate")) return self.migrate(args, false)
+    if (text.eq(command, "migrate:fresh")) return self.migrate(args, true)
+    if (text.eq(command, "migrate:status")) return self.status(args)
+    if (text.eq(command, "db:seed")) return self.seed(args)
+    if (text.eq(command, "route:list")) return self.routes(args)
+    if (text.eq(command, "key:generate")) return self.generateKey(args)
+    var msg = ByteBuf.new(self.a)
+    _ = msg.pushStr("unknown command '")
+    _ = msg.pushStr(command)
+    _ = msg.pushStr("'. Run help to list them")
+    return .Err(refuse(self.a, msg.asStr()))
+  }
+}
+
+/// Runs the command in `argv` and returns the exit status.
+pub fn run(argc: i32, argv: **u8, app: App) -> i32 {
+  var system = SystemAllocator.new()
+  var sync = system.syncAllocRef()
+  var a = sync.asAllocRef()
+  var args = match process.argsFromMain(a, argc, argv) {
+    .Ok(v) => v,
+    .Err(_) => { return 1 },
+  }
+  var words = args.asSlice()
+  if (words.len < 2 || text.eq(words[1], "help") || text.eq(words[1], "--help") || text.eq(words[1], "-h")) {
+    io.println(HELP)
+    return 0
+  }
+  var base = match process.get(a, "APP_BASE_PATH") {
+    .Ok(found) => match found { .Some(b) => b, .None => ByteBuf.new(a) },
+    .Err(_) => { return 1 },
+  }
+  if (base.len() == 0) { _ = base.pushStr(".") }
+  var console = Console { .sync = sync, .a = a, .app = app, .base = base }
+  return match console.dispatch(words[1], words[2..]) {
+    .Ok(_) => 0,
+    .Err(e) => {
+      io.eprint("error: ")
+      io.eprintln(e.msg())
+      return 1
+    },
+  }
+}

@@ -1,0 +1,615 @@
+// Pure-Silk AES-256-CBC + PKCS#7 + HMAC-SHA256 Laravel Encrypter, plus HMAC-SHA1 and SHA-256 hex.
+// Zero OpenSSL / libc crypto dependencies.
+import std.collections.bytes { ByteBuf }
+import std.crypto.digest { equal }
+import std.crypto.hmac { Hmac }
+import std.crypto.sha1 { Sha1 }
+import std.crypto.sha2 { Sha256 }
+import std.encoding.base64 as b64
+import std.encoding.hex as hex
+import std.json { JsonDoc }
+import std.mem.allocator { AllocRef }
+import std.random { fillBytes }
+import std.text { startsWith, trimAscii }
+import std.text.utf8 as utf8
+import core.error { Error }
+
+const SBOX: [256]u8 = {
+  0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+  0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+  0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+  0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+  0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+  0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+  0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+  0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+  0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+  0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+  0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+  0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+  0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+  0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+  0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+  0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+}
+
+const RCON: [10]u8 = { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36 }
+
+fn xtime(x: u8) -> u8 {
+  return @cast<u8>((x << 1) ^ (((x >> 7) & 1u8) * 0x1bu8))
+}
+
+fn expandKey256(key: &[32]u8, rk: &mut [240]u8) {
+  for (var i: usize = 0; i < 32; i++) {
+    (*rk)[i] = (*key)[i]
+  }
+  var word: usize = 8
+  while (word < 60) {
+    var prev = (word - 1) * 4
+    var t0 = (*rk)[prev]
+    var t1 = (*rk)[prev + 1]
+    var t2 = (*rk)[prev + 2]
+    var t3 = (*rk)[prev + 3]
+    if (word % 8 == 0) {
+      var tmp = t0
+      t0 = SBOX[@cast<usize>(t1)] ^ RCON[word / 8 - 1]
+      t1 = SBOX[@cast<usize>(t2)]
+      t2 = SBOX[@cast<usize>(t3)]
+      t3 = SBOX[@cast<usize>(tmp)]
+    } else if (word % 8 == 4) {
+      t0 = SBOX[@cast<usize>(t0)]
+      t1 = SBOX[@cast<usize>(t1)]
+      t2 = SBOX[@cast<usize>(t2)]
+      t3 = SBOX[@cast<usize>(t3)]
+    }
+    var dst = word * 4
+    var src = (word - 8) * 4
+    (*rk)[dst] = (*rk)[src] ^ t0
+    (*rk)[dst + 1] = (*rk)[src + 1] ^ t1
+    (*rk)[dst + 2] = (*rk)[src + 2] ^ t2
+    (*rk)[dst + 3] = (*rk)[src + 3] ^ t3
+    word += 1
+  }
+}
+
+fn addRoundKey(state: &mut [16]u8, rk: &[240]u8, round: usize) {
+  var off = round * 16
+  for (var i: usize = 0; i < 16; i++) {
+    (*state)[i] ^= (*rk)[off + i]
+  }
+}
+
+fn aes256EncryptBlock(rk: &[240]u8, state: &mut [16]u8) {
+  addRoundKey(state, rk, 0)
+  for (var r: usize = 1; r <= 14; r++) {
+    // SubBytes
+    for (var i: usize = 0; i < 16; i++) {
+      (*state)[i] = SBOX[@cast<usize>((*state)[i])]
+    }
+    // ShiftRows (column-major state[row + 4*col])
+    var t = (*state)[1]
+    (*state)[1] = (*state)[5]
+    (*state)[5] = (*state)[9]
+    (*state)[9] = (*state)[13]
+    (*state)[13] = t
+
+    t = (*state)[2]
+    (*state)[2] = (*state)[10]
+    (*state)[10] = t
+    t = (*state)[6]
+    (*state)[6] = (*state)[14]
+    (*state)[14] = t
+
+    t = (*state)[15]
+    (*state)[15] = (*state)[11]
+    (*state)[11] = (*state)[7]
+    (*state)[7] = (*state)[3]
+    (*state)[3] = t
+
+    // MixColumns (skip on final round)
+    if (r < 14) {
+      for (var c: usize = 0; c < 4; c++) {
+        var idx = c * 4
+        var s0 = (*state)[idx]
+        var s1 = (*state)[idx + 1]
+        var s2 = (*state)[idx + 2]
+        var s3 = (*state)[idx + 3]
+        var xorAll = s0 ^ s1 ^ s2 ^ s3
+        (*state)[idx] = s0 ^ xorAll ^ xtime(s0 ^ s1)
+        (*state)[idx + 1] = s1 ^ xorAll ^ xtime(s1 ^ s2)
+        (*state)[idx + 2] = s2 ^ xorAll ^ xtime(s2 ^ s3)
+        (*state)[idx + 3] = s3 ^ xorAll ^ xtime(s3 ^ s0)
+      }
+    }
+    addRoundKey(state, rk, r)
+  }
+}
+
+fn aes256DecryptBlock(rk: &[240]u8, invSbox: &[256]u8, state: &mut [16]u8) {
+  addRoundKey(state, rk, 14)
+  var r: usize = 14
+  while (r >= 1) {
+    // InvShiftRows
+    var t = (*state)[13]
+    (*state)[13] = (*state)[9]
+    (*state)[9] = (*state)[5]
+    (*state)[5] = (*state)[1]
+    (*state)[1] = t
+
+    t = (*state)[2]
+    (*state)[2] = (*state)[10]
+    (*state)[10] = t
+    t = (*state)[6]
+    (*state)[6] = (*state)[14]
+    (*state)[14] = t
+
+    t = (*state)[3]
+    (*state)[3] = (*state)[7]
+    (*state)[7] = (*state)[11]
+    (*state)[11] = (*state)[15]
+    (*state)[15] = t
+
+    // InvSubBytes
+    for (var i: usize = 0; i < 16; i++) {
+      (*state)[i] = (*invSbox)[@cast<usize>((*state)[i])]
+    }
+    addRoundKey(state, rk, r - 1)
+
+    // InvMixColumns (skip after final AddRoundKey round 0)
+    if (r > 1) {
+      for (var c: usize = 0; c < 4; c++) {
+        var idx = c * 4
+        var s0 = (*state)[idx]
+        var s1 = (*state)[idx + 1]
+        var s2 = (*state)[idx + 2]
+        var s3 = (*state)[idx + 3]
+
+        var s0_2 = xtime(s0)
+        var s0_4 = xtime(s0_2)
+        var s0_8 = xtime(s0_4)
+        var s1_2 = xtime(s1)
+        var s1_4 = xtime(s1_2)
+        var s1_8 = xtime(s1_4)
+        var s2_2 = xtime(s2)
+        var s2_4 = xtime(s2_2)
+        var s2_8 = xtime(s2_4)
+        var s3_2 = xtime(s3)
+        var s3_4 = xtime(s3_2)
+        var s3_8 = xtime(s3_4)
+
+        var m14_0 = s0_8 ^ s0_4 ^ s0_2
+        var m11_0 = s0_8 ^ s0_2 ^ s0
+        var m13_0 = s0_8 ^ s0_4 ^ s0
+        var m9_0 = s0_8 ^ s0
+
+        var m14_1 = s1_8 ^ s1_4 ^ s1_2
+        var m11_1 = s1_8 ^ s1_2 ^ s1
+        var m13_1 = s1_8 ^ s1_4 ^ s1
+        var m9_1 = s1_8 ^ s1
+
+        var m14_2 = s2_8 ^ s2_4 ^ s2_2
+        var m11_2 = s2_8 ^ s2_2 ^ s2
+        var m13_2 = s2_8 ^ s2_4 ^ s2
+        var m9_2 = s2_8 ^ s2
+
+        var m14_3 = s3_8 ^ s3_4 ^ s3_2
+        var m11_3 = s3_8 ^ s3_2 ^ s3
+        var m13_3 = s3_8 ^ s3_4 ^ s3
+        var m9_3 = s3_8 ^ s3
+
+        (*state)[idx] = m14_0 ^ m11_1 ^ m13_2 ^ m9_3
+        (*state)[idx + 1] = m9_0 ^ m14_1 ^ m11_2 ^ m13_3
+        (*state)[idx + 2] = m13_0 ^ m9_1 ^ m14_2 ^ m11_3
+        (*state)[idx + 3] = m11_0 ^ m13_1 ^ m9_2 ^ m14_3
+      }
+    }
+    r -= 1
+  }
+}
+
+pub fn sha256Hex(data: &[u8], out: &mut [64]u8) {
+  var d = Sha256.hash(data)
+  d.toHex(out)
+}
+
+pub fn hmacSha256Hex(key: &[u8], parts: &[&[u8]], out: &mut [64]u8) {
+  var mac = Hmac.new(.Sha256, key)
+  for (var i: usize = 0; i < parts.len; i++) {
+    mac.update(parts[i])
+  }
+  var digest = mac.finish()
+  _ = hex.encode(digest.asBytes(), (*out)[..])
+}
+
+pub fn hmacSha256VerifyHex(key: &[u8], parts: &[&[u8]], sigHex: str) -> bool {
+  if (sigHex.len != 64) {
+    return false
+  }
+  var provided: [32]u8 = {}
+  match hex.decode(sigHex, provided[..]) {
+    .Ok(n) => {
+      if (n != 32) {
+        return false
+      }
+    },
+    .Err(_) => { return false },
+  }
+  var mac = Hmac.new(.Sha256, key)
+  for (var i: usize = 0; i < parts.len; i++) {
+    mac.update(parts[i])
+  }
+  var expected = mac.finish()
+  return equal(expected.asBytes(), provided[..])
+}
+
+// RFC 2104 HMAC-SHA1 over std.crypto.sha1.Sha1 (used for EncryptCookies v2 prefix).
+pub fn hmacSha1Hex(key: &[u8], parts: &[&[u8]], out: &mut [40]u8) {
+  var pad: [64]u8 = {}
+  if (key.len > 64) {
+    var kh = Sha1.hash(key)
+    var kb = kh.asBytes()
+    for (var i: usize = 0; i < 20; i++) {
+      pad[i] = kb[i]
+    }
+  } else {
+    for (var i: usize = 0; i < key.len; i++) {
+      pad[i] = key[i]
+    }
+  }
+  var inner = Sha1.new()
+  var ipad: [64]u8 = {}
+  for (var i: usize = 0; i < 64; i++) {
+    ipad[i] = pad[i] ^ 0x36u8
+  }
+  inner.update(ipad[..])
+  for (var i: usize = 0; i < parts.len; i++) {
+    inner.update(parts[i])
+  }
+  var innerDigest = inner.finish()
+
+  var outer = Sha1.new()
+  var opad: [64]u8 = {}
+  for (var i: usize = 0; i < 64; i++) {
+    opad[i] = pad[i] ^ 0x5cu8
+  }
+  outer.update(opad[..])
+  outer.update(innerDigest.asBytes())
+  var outerDigest = outer.finish()
+  _ = hex.encode(outerDigest.asBytes(), (*out)[..])
+}
+
+fn decodeKey32(a: AllocRef, raw: str) -> Result<[32]u8, Error> {
+  var key: [32]u8 = {}
+  if (startsWith(raw, "base64:")) {
+    var encoded = raw[7..]
+    var dlen = match b64.decodedLength(encoded, .Standard) {
+      .Ok(n) => n,
+      .Err(_) => { return .Err(Error.crypt(a, "the application encryption key isn't valid base64")) },
+    }
+    if (dlen != 32) {
+      return .Err(Error.crypt(a, "the application encryption key must be 32 bytes for aes-256-cbc"))
+    }
+    match b64.decode(encoded, key[..], .Standard) {
+      .Ok(_) => { return .Ok(key) },
+      .Err(_) => { return .Err(Error.crypt(a, "the application encryption key isn't valid base64")) },
+    }
+  }
+  if (raw.len != 32) {
+    return .Err(Error.crypt(a, "the application encryption key must be 32 bytes for aes-256-cbc"))
+  }
+  for (var i: usize = 0; i < 32; i++) {
+    key[i] = raw[i]
+  }
+  return .Ok(key)
+}
+
+pub owned struct Encrypter {
+  rawKey: [32]u8,
+  roundKeys: [240]u8,
+  invSbox: [256]u8,
+  hasIvOverride: bool,
+  ivOverride: [16]u8,
+}
+
+impl Encrypter {
+  pub fn fromKeyBytes(key: &[u8]) -> Encrypter {
+    var enc = Encrypter {
+      .rawKey = {},
+      .roundKeys = {},
+      .invSbox = {},
+      .hasIvOverride = false,
+      .ivOverride = {},
+    }
+    for (var i: usize = 0; i < 32; i++) {
+      enc.rawKey[i] = key[i]
+    }
+    expandKey256(&enc.rawKey, &mut enc.roundKeys)
+    for (var i: usize = 0; i < 256; i++) {
+      enc.invSbox[@cast<usize>(SBOX[i])] = @cast<u8>(i)
+    }
+    return enc
+  }
+
+  pub fn fromKeyStr(a: AllocRef, raw: str) -> Result<Encrypter, Error> {
+    var key = try decodeKey32(a, raw)
+    return .Ok(Encrypter.fromKeyBytes(key[..]))
+  }
+
+  pub fn withIvForTest(a: AllocRef, raw: str, iv: &[u8]) -> Result<Encrypter, Error> {
+    var enc = try Encrypter.fromKeyStr(a, raw)
+    enc.hasIvOverride = true
+    for (var i: usize = 0; i < 16; i++) {
+      enc.ivOverride[i] = iv[i]
+    }
+    return .Ok(enc)
+  }
+
+  pub fn key(self: &Self) -> &[u8] {
+    return self.rawKey[..]
+  }
+
+  pub fn encryptBytes(self: &Self, a: AllocRef, data: &[u8]) -> Result<ByteBuf, Error> {
+    var iv: [16]u8 = {}
+    if (self.hasIvOverride) {
+      for (var i: usize = 0; i < 16; i++) {
+        iv[i] = self.ivOverride[i]
+      }
+    } else {
+      match fillBytes(iv[..]) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(Error.crypt(a, "couldn't provide random bytes for IV")) },
+      }
+    }
+
+    // AES-256-CBC with PKCS#7 padding
+    var padLen = 16usize - (data.len % 16usize)
+    var ctLen = data.len + padLen
+    var ct = match ByteBuf.withCapacity(a, ctLen) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    unsafe {
+      match ct.extendUninitialized(ctLen) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+      }
+    }
+    var ctSlice = ct.asMutBytes()
+    var prev = iv
+    var pos: usize = 0
+    while (pos < ctLen) {
+      var block: [16]u8 = {}
+      for (var i: usize = 0; i < 16; i++) {
+        var idx = pos + i
+        var pb = (idx < data.len) ? data[idx] : @cast<u8>(padLen)
+        block[i] = pb ^ prev[i]
+      }
+      aes256EncryptBlock(&self.roundKeys, &mut block)
+      for (var i: usize = 0; i < 16; i++) {
+        ctSlice[pos + i] = block[i]
+        prev[i] = block[i]
+      }
+      pos += 16
+    }
+
+    // Base64 encode IV and ciphertext
+    var ivB64: [24]u8 = {}
+    _ = b64.encode(iv[..], ivB64[..], .Standard)
+
+    var valB64Len = match b64.encodedLength(ctLen, .Standard) {
+      .Ok(n) => n,
+      .Err(_) => { return .Err(Error.crypt(a, "payload size overflow")) },
+    }
+    var valB64 = match ByteBuf.withCapacity(a, valB64Len) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    unsafe {
+      match valB64.extendUninitialized(valB64Len) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+      }
+    }
+    _ = b64.encode(ct.asBytes(), valB64.asMutBytes(), .Standard)
+
+    // HMAC-SHA256(decoded_32B_key, iv_b64 || value_b64) lowercase hex
+    var parts: [2]&[u8] = { ivB64[..], valB64.asBytes() }
+    var macHex: [64]u8 = {}
+    hmacSha256Hex(self.rawKey[..], parts[..], &mut macHex)
+
+    // JSON envelope: {"iv":"...","value":"...","mac":"...","tag":""}
+    var envLen = 7 + 24 + 10 + valB64Len + 8 + 64 + 10
+    var env = match ByteBuf.withCapacity(a, envLen) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    match env.pushStr("{\"iv\":\"") { .Ok(_) => {}, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    match env.pushBytes(ivB64[..]) { .Ok(_) => {}, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    match env.pushStr("\",\"value\":\"") { .Ok(_) => {}, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    match env.pushBytes(valB64.asBytes()) { .Ok(_) => {}, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    match env.pushStr("\",\"mac\":\"") { .Ok(_) => {}, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    match env.pushBytes(macHex[..]) { .Ok(_) => {}, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    match env.pushStr("\",\"tag\":\"\"}") { .Ok(_) => {}, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+
+    // Final outer base64
+    var outLen = match b64.encodedLength(env.len(), .Standard) {
+      .Ok(n) => n,
+      .Err(_) => { return .Err(Error.crypt(a, "payload size overflow")) },
+    }
+    var out = match ByteBuf.withCapacity(a, outLen) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    unsafe {
+      match out.extendUninitialized(outLen) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+      }
+    }
+    _ = b64.encode(env.asBytes(), out.asMutBytes(), .Standard)
+    return .Ok(out)
+  }
+
+  pub fn encryptString(self: &Self, a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+    return self.encryptBytes(a, s)
+  }
+
+  pub fn decryptBytes(self: &Self, a: AllocRef, payload: str) -> Result<ByteBuf, Error> {
+    var trimmed = trimAscii(payload)
+    var jsonLen = match b64.decodedLength(trimmed, .Standard) {
+      .Ok(n) => n,
+      .Err(_) => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+    var jsonBuf = match ByteBuf.withCapacity(a, jsonLen) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    unsafe {
+      match jsonBuf.extendUninitialized(jsonLen) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+      }
+    }
+    match b64.decode(trimmed, jsonBuf.asMutBytes(), .Standard) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+
+    var doc = match JsonDoc.parse(a, jsonBuf.asStr()) {
+      .Ok(d) => d,
+      .Err(_) => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+    var root = doc.root()
+    if (doc.kind(root) != .Object) {
+      return .Err(Error.crypt(a, "The payload is invalid."))
+    }
+    var ivB64 = match doc.getStr(root, "iv") {
+      .Some(s) => s,
+      .None => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+    var valB64 = match doc.getStr(root, "value") {
+      .Some(s) => s,
+      .None => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+    var macStr = match doc.getStr(root, "mac") {
+      .Some(s) => s,
+      .None => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+    var tagB64: str = ""
+    match doc.get(root, "tag") {
+      .Some(tid) => {
+        tagB64 = match doc.asStr(tid) {
+          .Some(s) => s,
+          .None => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+        }
+      },
+      .None => {},
+    }
+
+    var ivLen = match b64.decodedLength(ivB64, .Standard) {
+      .Ok(n) => n,
+      .Err(_) => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+    if (ivLen != 16) {
+      return .Err(Error.crypt(a, "The payload is invalid."))
+    }
+    var iv: [16]u8 = {}
+    match b64.decode(ivB64, iv[..], .Standard) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+
+    var ctLen = match b64.decodedLength(valB64, .Standard) {
+      .Ok(n) => n,
+      .Err(_) => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+    var ct = match ByteBuf.withCapacity(a, ctLen) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    if (ctLen > 0) {
+      unsafe {
+        match ct.extendUninitialized(ctLen) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+        }
+      }
+      match b64.decode(valB64, ct.asMutBytes(), .Standard) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+      }
+    }
+
+    var tagLen = match b64.decodedLength(tagB64, .Standard) {
+      .Ok(n) => n,
+      .Err(_) => { return .Err(Error.crypt(a, "The payload is invalid.")) },
+    }
+    if (tagLen != 0) {
+      return .Err(Error.crypt(a, "Could not decrypt the data."))
+    }
+
+    // Constant-time HMAC-SHA256 verification BEFORE decryption.
+    var parts: [2]&[u8] = { ivB64, valB64 }
+    if (!hmacSha256VerifyHex(self.rawKey[..], parts[..], macStr)) {
+      return .Err(Error.crypt(a, "The MAC is invalid."))
+    }
+
+    if (ctLen == 0 || ctLen % 16 != 0) {
+      return .Err(Error.crypt(a, "Could not decrypt the data."))
+    }
+
+    var pt = match ByteBuf.withCapacity(a, ctLen) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    unsafe {
+      match pt.extendUninitialized(ctLen) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+      }
+    }
+    var ctSlice = ct.asBytes()
+    var ptSlice = pt.asMutBytes()
+    var prev = iv
+    var pos: usize = 0
+    while (pos < ctLen) {
+      var block: [16]u8 = {}
+      var nextPrev: [16]u8 = {}
+      for (var i: usize = 0; i < 16; i++) {
+        var cb = ctSlice[pos + i]
+        block[i] = cb
+        nextPrev[i] = cb
+      }
+      aes256DecryptBlock(&self.roundKeys, &self.invSbox, &mut block)
+      for (var i: usize = 0; i < 16; i++) {
+        ptSlice[pos + i] = block[i] ^ prev[i]
+        prev[i] = nextPrev[i]
+      }
+      pos += 16
+    }
+
+    // Validate PKCS#7 padding in constant time over the trailing padLen bytes.
+    var padByte = ptSlice[ctLen - 1]
+    var padLen = @cast<usize>(padByte)
+    if (padLen == 0 || padLen > 16 || padLen > ctLen) {
+      return .Err(Error.crypt(a, "Could not decrypt the data."))
+    }
+    var bad: u8 = 0
+    for (var i: usize = 0; i < padLen; i++) {
+      bad |= ptSlice[ctLen - 1 - i] ^ padByte
+    }
+    if (bad != 0) {
+      return .Err(Error.crypt(a, "Could not decrypt the data."))
+    }
+    pt.truncate(ctLen - padLen)
+    return .Ok(pt)
+  }
+
+  pub fn decryptString(self: &Self, a: AllocRef, payload: str) -> Result<ByteBuf, Error> {
+    var pt = try self.decryptBytes(a, payload)
+    if (!utf8.isValid(pt.asStr())) {
+      return .Err(Error.crypt(a, "Could not decrypt the data."))
+    }
+    return .Ok(pt)
+  }
+}

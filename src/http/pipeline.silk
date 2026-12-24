@@ -1,0 +1,117 @@
+// Dynamic middleware pipeline matching upstream `laravel-rust-framework`.
+// Dispatches sequentially through global and route/group middleware slices
+// via `Next.run(req)` using type-erased `MiddlewareEntry` function pointers.
+import std.collections.bytes { ByteBuf }
+import std.io
+import std.mem.allocator { AllocRef }
+import core.context { Context }
+import core.error { Error }
+import http.request { Request }
+import http.response { Response }
+import routing.router { methodName }
+
+pub type RouteHandlerFn = *fn(&mut Request, &Context) -> Result<Response, Error>
+pub type MiddlewareCallFn = *fn(*const void, &mut Request, &mut Next, &Context) -> Result<Response, Error>
+
+pub struct Next<'a> {
+  pub chain: &'a [MiddlewareEntry],
+  pub index: usize,
+  pub routeChain: &'a [MiddlewareEntry],
+  pub routeIndex: usize,
+  pub handler: RouteHandlerFn,
+  pub ctx: &'a Context,
+}
+
+pub struct MiddlewareEntry {
+  pub name: str,
+  pub ctx: *const void,
+  pub call: *fn(*const void, &mut Request, &mut Next, &Context) -> Result<Response, Error>,
+}
+
+unsafe impl Send for MiddlewareEntry {}
+unsafe impl Sync for MiddlewareEntry {}
+
+/// Turns an error into a response. An unexpected one is logged, and its text reaches the
+/// client only when `APP_DEBUG` is on: it can hold SQL or file names.
+pub fn renderError(err: &Error, req: &Request, ctx: &Context) -> Response {
+  var a = req.alloc
+  var shown = err.clone(a)
+  if (err.status >= 500) {
+    var line = ByteBuf.new(a)
+    _ = line.pushStr("error: ")
+    _ = line.pushStr(err.msg())
+    _ = line.pushStr(" (")
+    _ = line.pushStr(methodName(req.method))
+    _ = line.push(' ')
+    _ = line.pushStr(req.path.asStr())
+    _ = line.push(')')
+    io.eprintln(line.asStr())
+    if (!ctx.config().appDebug) { shown = Error.abort(a, err.status, "Server Error") }
+  }
+  return match Response.fromErrorForRequest(a, &shown, req) {
+    .Ok(r) => r,
+    .Err(_) => Response.fatal500(a),
+  }
+}
+
+impl<'a> Next<'a> {
+  pub fn run(self: &mut Self, req: &mut Request) -> Result<Response, Error> {
+    if (self.index < self.chain.len) {
+      var idx = self.index
+      self.index = idx + 1
+      var entry = self.chain[idx]
+      var res = entry.call(entry.ctx, req, self, self.ctx)
+      return match res {
+        .Ok(r) => .Ok(r),
+        .Err(err) => {
+          return .Ok(renderError(&err, req, self.ctx))
+        },
+      }
+    }
+    if (self.routeIndex < self.routeChain.len) {
+      var idx = self.routeIndex
+      self.routeIndex = idx + 1
+      var entry = self.routeChain[idx]
+      var res = entry.call(entry.ctx, req, self, self.ctx)
+      return match res {
+        .Ok(r) => .Ok(r),
+        .Err(err) => {
+          return .Ok(renderError(&err, req, self.ctx))
+        },
+      }
+    }
+    var h = self.handler
+    var res = h(req, self.ctx)
+    return match res {
+      .Ok(r) => .Ok(r),
+      .Err(err) => {
+        return .Ok(renderError(&err, req, self.ctx))
+      },
+    }
+  }
+}
+
+/// Runs `chain` -> `routeChain` -> `handler`, catching errors through `Response.fromErrorForRequest`.
+pub fn runPipeline(
+  a: AllocRef,
+  chain: &[MiddlewareEntry],
+  routeChain: &[MiddlewareEntry],
+  handler: RouteHandlerFn,
+  req: &mut Request,
+  ctx: &Context,
+) -> Response {
+  var next: Next = {
+    .chain = chain,
+    .index = 0,
+    .routeChain = routeChain,
+    .routeIndex = 0,
+    .handler = handler,
+    .ctx = ctx,
+  }
+  return match next.run(req) {
+    .Ok(r) => r,
+    .Err(err) => {
+      return renderError(&err, req, ctx)
+    },
+  }
+}

@@ -1,0 +1,352 @@
+// HTTP response representation, headers/cookies helpers, acyclic extensions,
+// and error rendering boundary matching upstream `laravel-rust-framework`.
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef }
+import std.schema.json { JsonBufWriter }
+import std.text
+import core.cookie { Cookie, formatSetCookie }
+import core.error { AppError, Error }
+import core.html { escapeInto }
+import core.json_builder { Json }
+import core.json { JDoc, JNONE }
+import core.str { StrMap, StrPair, asciiLower }
+import http.request { ExtSlot, Request }
+
+pub owned struct Response {
+  pub status: u16,
+  pub reason: ByteBuf,
+  pub headers: Vec<StrPair>,
+  pub body: ByteBuf,
+  pub cookiesToSet: Vec<Cookie>,
+  pub extensions: StrMap<ExtSlot>,
+  pub alloc: AllocRef,
+}
+
+pub fn reasonForStatus(status: u16) -> str<'static> {
+  return match status {
+    200 => "OK",
+    201 => "Created",
+    202 => "Accepted",
+    204 => "No Content",
+    301 => "Moved Permanently",
+    302 => "Found",
+    303 => "See Other",
+    304 => "Not Modified",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    408 => "Request Timeout",
+    409 => "Conflict",
+    413 => "Content Too Large",
+    419 => "Page Expired",
+    422 => "Unprocessable Content",
+    429 => "Too Many Requests",
+    500 => "Internal Server Error",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    _ => "OK",
+  }
+}
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")),
+  }
+}
+
+fn copyBufLower(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match asciiLower(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")),
+  }
+}
+
+fn findHeaderIdx(headers: &[StrPair], name: str) -> Option<usize> {
+  for (var i: usize = 0; i < headers.len; i++) {
+    if (text.eqIgnoreAsciiCase(headers[i].key.asStr(), name)) return .Some(i)
+  }
+  return .None
+}
+
+impl Response {
+  pub fn new(a: AllocRef, status: u16, body: ByteBuf) -> Result<Self, Error> {
+    var r: Response = {
+      .status = status,
+      .reason = try copyBuf(a, reasonForStatus(status)),
+      .headers = Vec<StrPair>.new(a),
+      .body = body,
+      .cookiesToSet = Vec<Cookie>.new(a),
+      .extensions = StrMap<ExtSlot>.new(a),
+      .alloc = a,
+    }
+    return .Ok(r)
+  }
+
+  pub fn empty(a: AllocRef, status: u16) -> Result<Self, Error> {
+    return Response.new(a, status, ByteBuf.new(a))
+  }
+
+  pub fn text(a: AllocRef, status: u16, s: str) -> Result<Self, Error> {
+    var body = try copyBuf(a, s)
+    var res = try Response.new(a, status, body)
+    _ = try res.setHeader("content-type", "text/plain; charset=utf-8")
+    return .Ok(res)
+  }
+
+  pub fn html(a: AllocRef, status: u16, s: str) -> Result<Self, Error> {
+    var body = try copyBuf(a, s)
+    var res = try Response.new(a, status, body)
+    _ = try res.setHeader("content-type", "text/html; charset=utf-8")
+    return .Ok(res)
+  }
+
+  pub fn jsonBytes(a: AllocRef, status: u16, jsonStr: str) -> Result<Self, Error> {
+    var body = try copyBuf(a, jsonStr)
+    var res = try Response.new(a, status, body)
+    _ = try res.setHeader("content-type", "application/json")
+    return .Ok(res)
+  }
+
+  pub fn jsonOwned(a: AllocRef, status: u16, body: ByteBuf) -> Result<Self, Error> {
+    var res = try Response.new(a, status, body)
+    _ = try res.setHeader("content-type", "application/json")
+    return .Ok(res)
+  }
+
+  pub fn jsonDoc(a: AllocRef, status: u16, doc: &JDoc) -> Result<Self, Error> {
+    var root = doc.rootId()
+    var body = ByteBuf.new(a)
+    if (root == JNONE) {
+      body = try copyBuf(a, "{}")
+    } else {
+      body = try doc.stringify(a, root)
+    }
+    var res = try Response.new(a, status, body)
+    _ = try res.setHeader("content-type", "application/json")
+    return .Ok(res)
+  }
+
+  /// Finishes a built JSON value and sends it.
+  pub fn json(a: AllocRef, status: u16, value: Json) -> Result<Self, Error> {
+    var doc = try value.finish()
+    return Response.jsonDoc(a, status, &doc)
+  }
+
+  /// Sends the browser to `location` with a 302, or a 303 when it must switch to GET.
+  pub fn redirect(a: AllocRef, status: u16, location: str) -> Result<Self, Error> {
+    for (var i: usize = 0; i < location.len; i++) {
+      if (location[i] < 0x20 || location[i] == 0x7f) {
+        return .Err(Error.internal(a, "a redirect location has a control character"))
+      }
+    }
+    var res = try Response.empty(a, status)
+    _ = try res.setHeader("location", location)
+    return .Ok(res)
+  }
+
+  /// Renders an `Error` as JSON (`{"message":"..."}`).
+  pub fn fromError(a: AllocRef, err: &Error) -> Result<Self, Error> {
+    var status = err.status
+    var msg = err.message.asStr()
+    if (msg.len == 0) msg = reasonForStatus(status)
+    var buf = ByteBuf.new(a)
+    var w = JsonBufWriter.new(&mut buf)
+    var first = true
+    _ = w.beginObj()
+    _ = w.kvStr("message", msg, &mut first)
+    _ = w.endObj()
+    var res = try Response.jsonOwned(a, status, buf)
+    if (err.csrfError) {
+      _ = try res.setHeader("x-csrf-error", "token-mismatch")
+    }
+    if (err.allow.len() > 0) {
+      _ = try res.setHeader("allow", err.allow.asStr())
+    }
+    if (err.retryAfter > 0) {
+      var ra = ByteBuf.new(a)
+      _ = ra.pushU64(err.retryAfter)
+      _ = try res.setHeader("retry-after", ra.asStr())
+    }
+    return .Ok(res)
+  }
+
+  /// Renders an `Error` respecting `req.expectsJson()` (JSON for API/Accept:json, HTML otherwise).
+  pub fn fromErrorForRequest(a: AllocRef, err: &Error, req: &Request) -> Result<Self, Error> {
+    if (req.expectsJson()) {
+      return Response.fromError(a, err)
+    }
+    var status = err.status
+    var reason = reasonForStatus(status)
+    var shown = reason
+    if (status == 403 && err.message.len() > 0) {
+      shown = err.message.asStr()
+    }
+    var html = ByteBuf.new(a)
+    _ = html.pushStr("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    _ = html.pushU64(@cast<u64>(status))
+    _ = html.push(' ')
+    _ = escapeInto(reason, &mut html)
+    _ = html.pushStr("</title></head><body><div class=\"laravel-error\"><div class=\"center\"><strong>")
+    _ = html.pushU64(@cast<u64>(status))
+    _ = html.pushStr("</strong><span>")
+    _ = escapeInto(shown, &mut html)
+    _ = html.pushStr("</span></div></div></body></html>")
+
+    var res = try Response.new(a, status, html)
+    _ = try res.setHeader("content-type", "text/html; charset=utf-8")
+    if (err.csrfError) {
+      _ = try res.setHeader("x-csrf-error", "token-mismatch")
+    }
+    if (err.allow.len() > 0) {
+      _ = try res.setHeader("allow", err.allow.asStr())
+    }
+    if (err.retryAfter > 0) {
+      var ra = ByteBuf.new(a)
+      _ = ra.pushU64(err.retryAfter)
+      _ = try res.setHeader("retry-after", ra.asStr())
+    }
+    return .Ok(res)
+  }
+
+  /// Minimal guaranteed-non-failing fallback 500 JSON response for OOM boundaries.
+  pub fn fatal500(a: AllocRef) -> Self {
+    var body = ByteBuf.new(a)
+    _ = body.pushStr("{\"message\":\"Server Error\"}")
+    var r: Response = {
+      .status = 500,
+      .reason = ByteBuf.new(a),
+      .headers = Vec<StrPair>.new(a),
+      .body = body,
+      .cookiesToSet = Vec<Cookie>.new(a),
+      .extensions = StrMap<ExtSlot>.new(a),
+      .alloc = a,
+    }
+    _ = r.reason.pushStr("Internal Server Error")
+    return r
+  }
+
+  pub fn header(self: &Self, name: str) -> Option<str> {
+    return match findHeaderIdx(self.headers.asSlice(), name) {
+      .Some(idx) => .Some(self.headers.asSlice()[idx].val.asStr()),
+      .None => .None,
+    }
+  }
+
+  pub fn hasHeader(self: &Self, name: str) -> bool {
+    return match findHeaderIdx(self.headers.asSlice(), name) {
+      .Some(_) => true,
+      .None => false,
+    }
+  }
+
+  pub fn setHeader(self: &mut Self, name: str, val: str) -> Result<bool, Error> {
+    var lower = try copyBufLower(self.alloc, name)
+    var vBuf = try copyBuf(self.alloc, val)
+    var replaced = false
+    var i: usize = 0
+    while (i < self.headers.len()) {
+      if (text.eqIgnoreAsciiCase(self.headers.asSlice()[i].key.asStr(), name)) {
+        if (!replaced) {
+          var kClone = match lower.clone(self.alloc) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+          }
+          var vClone = match vBuf.clone(self.alloc) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+          }
+          var p: StrPair = { .key = kClone, .val = vClone }
+          self.headers.asMutSlice()[i] = p
+          replaced = true
+          i++
+        } else {
+          _ = self.headers.remove(i)
+        }
+      } else {
+        i++
+      }
+    }
+    if (!replaced) {
+      var p: StrPair = { .key = lower, .val = vBuf }
+      if let .Err(_) = self.headers.push(p) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+    }
+    return .Ok(true)
+  }
+
+  pub fn setHeaderIfMissing(self: &mut Self, name: str, val: str) -> Result<bool, Error> {
+    if (self.hasHeader(name)) return .Ok(false)
+    return self.setHeader(name, val)
+  }
+
+  pub fn addHeader(self: &mut Self, name: str, val: str) -> Result<bool, Error> {
+    var k = try copyBufLower(self.alloc, name)
+    var v = try copyBuf(self.alloc, val)
+    var p: StrPair = { .key = k, .val = v }
+    if let .Err(_) = self.headers.push(p) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+    return .Ok(true)
+  }
+
+  pub fn removeHeader(self: &mut Self, name: str) {
+    var i: usize = 0
+    while (i < self.headers.len()) {
+      if (text.eqIgnoreAsciiCase(self.headers.asSlice()[i].key.asStr(), name)) {
+        _ = self.headers.remove(i)
+      } else {
+        i++
+      }
+    }
+  }
+
+  /// Attaches a cookie, replacing any pending cookie with the same name and path.
+  pub fn withCookie(self: &mut Self, c: Cookie) -> Result<bool, Error> {
+    for (var i: usize = 0; i < self.cookiesToSet.len(); i++) {
+      var ex = &self.cookiesToSet.asSlice()[i]
+      if (text.eq(ex.name.asStr(), c.name.asStr()) && text.eq(ex.path.asStr(), c.path.asStr())) {
+        self.cookiesToSet.asMutSlice()[i] = c
+        return .Ok(true)
+      }
+    }
+    if let .Err(_) = self.cookiesToSet.push(c) {
+      return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+    }
+    return .Ok(true)
+  }
+
+  /// Formats all pending `cookiesToSet` into `set-cookie` headers and clears `cookiesToSet`.
+  pub fn serializeCookies(self: &mut Self) -> Result<bool, Error> {
+    var count = self.cookiesToSet.len()
+    for (var i: usize = 0; i < count; i++) {
+      var formatted = match formatSetCookie(self.alloc, &self.cookiesToSet.asSlice()[i]) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) },
+      }
+      _ = try self.addHeader("set-cookie", formatted.asStr())
+    }
+    self.cookiesToSet.clear()
+    return .Ok(true)
+  }
+
+  pub fn setExtensionRaw(self: &mut Self, key: str, ptr: *void, dropFn: *fn(*void, AllocRef), alloc: AllocRef) -> Result<bool, Error> {
+    var slot: ExtSlot = { .ptr = ptr, .dropFn = dropFn, .alloc = alloc }
+    return match self.extensions.insert(key, slot) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")),
+    }
+  }
+
+  pub fn extensionRaw(self: &Self, key: str) -> Option<*void> {
+    return match self.extensions.get(key) {
+      .Some(slot) => .Some(slot.ptr),
+      .None => .None,
+    }
+  }
+
+  pub fn removeExtensionRaw(self: &mut Self, key: str) -> Option<ExtSlot> {
+    return self.extensions.remove(key)
+  }
+}

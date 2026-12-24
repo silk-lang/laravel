@@ -1,0 +1,1278 @@
+// HTTP request representation, header/cookie/query parsing, lazy body input
+// loading (JSON & URL-encoded forms with bracket nesting), deferred input
+// transforms (TrimStrings, ConvertEmptyStringsToNull), and acyclic extensions.
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text
+import std.uri.percent
+import core.config { Config }
+import core.cookie { parseCookieHeader }
+import core.error { AppError, Error }
+import core.json { JDoc, JKind, JNONE }
+import core.str { StrMap, StrPair, trimNullAndWs, asciiLower, parseF64Simple }
+import routing.router { HttpMethod, parseMethod, methodName }
+
+/// Type-erased heap-allocated slot mirroring Rust/Axum `http::Extensions`.
+/// Keeps `http` strictly acyclic with `session` and `app`.
+pub owned struct ExtSlot {
+  pub ptr: *void,
+  pub dropFn: *fn(*void, AllocRef),
+  pub alloc: AllocRef,
+}
+
+unsafe impl Send for ExtSlot {}
+unsafe impl Sync for ExtSlot {}
+
+impl Drop for ExtSlot {
+  fn drop(self: &mut Self) {
+    if (self.ptr != nullptr) {
+      var fnPtr = self.dropFn
+      var p = self.ptr
+      var a = self.alloc
+      self.ptr = nullptr
+      fnPtr(p, a)
+    }
+  }
+}
+
+pub fn extDropNoop(ptr: *void, a: AllocRef) {
+  _ = ptr
+  _ = a
+}
+
+pub enum BodyKind : u8 { Json, Form, Multipart, Other }
+
+pub const DEFAULT_MAX_BODY_BYTES: usize = 2097152 // 2 MiB
+pub const DEFAULT_MAX_INPUT_VARS: usize = 1000
+const MAX_FORM_NESTING: usize = 64
+
+pub const TRANSFORM_TRIM_STRINGS: u8 = 0
+pub const TRANSFORM_EMPTY_TO_NULL: u8 = 1
+pub const TRANSFORM_CUSTOM: u8 = 2
+
+pub type CustomTransformFn = *fn(*const void, str, &mut JDoc, u32)
+
+/// Deferred input transform applied when `loadInput()` materializes JSON or form input.
+pub owned struct InputTransform {
+  pub kind: u8,
+  pub except: Vec<ByteBuf>,
+  pub ctx: *const void,
+  pub customFn: Option<CustomTransformFn>,
+}
+
+unsafe impl Send for InputTransform {}
+unsafe impl Sync for InputTransform {}
+
+impl InputTransform {
+  pub fn trim(a: AllocRef, except: Vec<ByteBuf>) -> Self {
+    _ = a
+    var t: InputTransform = {
+      .kind = TRANSFORM_TRIM_STRINGS,
+      .except = except,
+      .ctx = nullptr,
+      .customFn = .None,
+    }
+    return t
+  }
+
+  pub fn emptyToNull(a: AllocRef, except: Vec<ByteBuf>) -> Self {
+    _ = a
+    var t: InputTransform = {
+      .kind = TRANSFORM_EMPTY_TO_NULL,
+      .except = except,
+      .ctx = nullptr,
+      .customFn = .None,
+    }
+    return t
+  }
+
+  pub fn custom(a: AllocRef, ctx: *const void, fnPtr: CustomTransformFn) -> Self {
+    var t: InputTransform = {
+      .kind = TRANSFORM_CUSTOM,
+      .except = Vec<ByteBuf>.new(a),
+      .ctx = ctx,
+      .customFn = .Some(fnPtr),
+    }
+    return t
+  }
+}
+
+pub owned struct Request {
+  pub alloc: AllocRef,
+  pub method: HttpMethod,
+  pub methodStr: ByteBuf,
+  pub scheme: ByteBuf,
+  pub host: ByteBuf,
+  pub path: ByteBuf,
+  pub query: ByteBuf,
+  pub headers: Vec<StrPair>,
+  pub cookies: Vec<StrPair>,
+  pub queryParams: Vec<StrPair>,
+  pub body: ByteBuf,
+  pub routeParams: Vec<StrPair>,
+  pub routeName: ByteBuf,
+  pub routeGroup: ByteBuf,
+  pub inputJson: Option<JDoc>,
+  pub bodyLoaded: bool,
+  pub maxBody: Option<usize>,
+  pub transforms: Vec<InputTransform>,
+  pub extensions: StrMap<ExtSlot>,
+  pub authUserId: Option<i64>,
+  pub authUserName: ByteBuf,
+  pub authUserEmail: ByteBuf,
+  pub authTokenName: ByteBuf,
+  pub authTokenAbilities: ByteBuf,
+  pub clientIp: ByteBuf,
+  pub peerIp: ByteBuf,
+  pub skipTrim: bool,
+}
+
+fn emptyBuf(a: AllocRef) -> ByteBuf {
+  return ByteBuf.new(a)
+}
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")),
+  }
+}
+
+fn copyBufLower(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match asciiLower(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")),
+  }
+}
+
+fn trimAsciiSlashes(s: str) -> str {
+  var start: usize = 0
+  var end: usize = s.len
+  while (start < end && s[start] == '/') start++
+  while (end > start && s[end - 1] == '/') end--
+  return s[start..end]
+}
+
+/// Wildcard `*` pattern matching identical to upstream `laravel_core::str::text::resembles`.
+pub fn strResembles(value: str, pattern: str) -> bool {
+  var firstOpt = text.findByte(pattern, '*', 0)
+  var first = match firstOpt {
+    .Some(idx) => idx,
+    .None => { return text.eq(value, pattern) },
+  }
+  if (!text.startsWith(value, pattern[..first])) return false
+  var v = value[first..]
+  var rest = pattern[first + 1..]
+  var lastOpt = text.rfindByte(rest, '*')
+  var last = match lastOpt {
+    .Some(idx) => idx,
+    .None => { return text.endsWith(v, rest) },
+  }
+  var suffix = rest[last + 1..]
+  if (!text.endsWith(v, suffix)) return false
+  var vMid = v[..v.len - suffix.len]
+  var pMid = pattern[first..first + 1 + last + 1]
+
+  var pIdx: usize = 0
+  var vIdx: usize = 0
+  var hasStar = false
+  var starP: usize = 0
+  var starV: usize = 0
+  while (vIdx < vMid.len) {
+    if (pIdx < pMid.len && pMid[pIdx] == '*') {
+      hasStar = true
+      starP = pIdx
+      starV = vIdx
+      pIdx++
+    } else if (pIdx < pMid.len && pMid[pIdx] == vMid[vIdx]) {
+      pIdx++
+      vIdx++
+    } else if (hasStar) {
+      pIdx = starP + 1
+      starV++
+      vIdx = starV
+    } else {
+      return false
+    }
+  }
+  while (pIdx < pMid.len) {
+    if (pMid[pIdx] != '*') return false
+    pIdx++
+  }
+  return true
+}
+
+fn isAlphaNumAscii(c: u8) -> bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+fn isValidHostHeader(value: str) -> bool {
+  if (value.len == 0) return false
+  var host = value
+  var port: str = ""
+  if (value[0] == '[') {
+    var closeOpt = text.findByte(value, ']', 1)
+    var close = match closeOpt {
+      .Some(i) => i,
+      .None => { return false },
+    }
+    if (close == 1) return false
+    for (var i: usize = 1; i < close; i++) {
+      var c = value[i]
+      if (!isAlphaNumAscii(c) && c != ':' && c != '.') return false
+    }
+    host = ""
+    port = value[close + 1..]
+  } else {
+    match text.rfindByte(value, ':') {
+      .Some(colon) => {
+        host = value[..colon]
+        port = value[colon..]
+      },
+      .None => {},
+    }
+    if (host.len == 0) return false
+    for (var i: usize = 0; i < host.len; i++) {
+      var c = host[i]
+      if (!isAlphaNumAscii(c) && c != '-' && c != '.' && c != '_') return false
+    }
+  }
+  if (port.len == 0) return true
+  if (port[0] != ':' || port.len == 1 || port.len > 6) return false
+  for (var i: usize = 1; i < port.len; i++) {
+    if (port[i] < '0' || port[i] > '9') return false
+  }
+  return true
+}
+
+/// Strips scheme and port from a URL or origin (`http://[::1]:8000/x` -> `[::1]`).
+pub fn hostOfUrl(url: str) -> str {
+  var authority = url
+  match text.findStr(url, "://", 0) {
+    .Some(pos) => { authority = url[pos + 3..] },
+    .None => {},
+  }
+  var end = authority.len
+  for (var i: usize = 0; i < authority.len; i++) {
+    var c = authority[i]
+    if (c == '/' || c == '?' || c == '#') {
+      end = i
+      break
+    }
+  }
+  authority = authority[..end]
+  if (authority.len > 0 && authority[0] == '[') {
+    match text.findByte(authority, ']', 1) {
+      .Some(close) => { return authority[..close + 1] },
+      .None => { return authority },
+    }
+  }
+  match text.findByte(authority, ':', 0) {
+    .Some(colon) => { return authority[..colon] },
+    .None => { return authority },
+  }
+}
+
+fn firstForwardedValue(raw: str) -> Option<str> {
+  var part = raw
+  match text.findByte(raw, ',', 0) {
+    .Some(comma) => { part = raw[..comma] },
+    .None => {},
+  }
+  var trimmed = text.trimAscii(part)
+  if (trimmed.len == 0) return .None
+  return .Some(trimmed)
+}
+
+struct TargetParts {
+  scheme: str,
+  authority: str,
+  path: str,
+  query: str,
+}
+
+fn parseTargetParts(target: str) -> TargetParts {
+  // Returns (scheme, authority, path, query).
+  var scheme: str = ""
+  var authority: str = ""
+  var rest = target
+  match text.findStr(target, "://", 0) {
+    .Some(idx) => {
+      scheme = target[..idx]
+      var afterScheme = target[idx + 3..]
+      var pathStart = afterScheme.len
+      for (var i: usize = 0; i < afterScheme.len; i++) {
+        var c = afterScheme[i]
+        if (c == '/' || c == '?' || c == '#') {
+          pathStart = i
+          break
+        }
+      }
+      authority = afterScheme[..pathStart]
+      rest = afterScheme[pathStart..]
+    },
+    .None => {},
+  }
+  // Drop fragment if present.
+  match text.findByte(rest, '#', 0) {
+    .Some(h) => { rest = rest[..h] },
+    .None => {},
+  }
+  var path = rest
+  var query: str = ""
+  match text.findByte(rest, '?', 0) {
+    .Some(q) => {
+      path = rest[..q]
+      query = rest[q + 1..]
+    },
+    .None => {},
+  }
+  if (path.len == 0) path = "/"
+  return TargetParts { .scheme = scheme, .authority = authority, .path = path, .query = query }
+}
+
+fn decodeFormIntoBuf(a: AllocRef, raw: str) -> Result<ByteBuf, Error> {
+  return match percent.decodeForm(a, raw) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => {
+      // Lossy fallback: copy literal bytes (matching url::form_urlencoded behavior for stray '%').
+      var out = ByteBuf.new(a)
+      var i: usize = 0
+      while (i < raw.len) {
+        var c = raw[i]
+        if (c == '+') {
+          if let .Err(_) = out.push(' ') { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+          i++
+        } else if (c == '%' && percent.validEscape(raw, i)) {
+          match percent.escapeValue(raw, i) {
+            .Some(v) => {
+              if let .Err(_) = out.push(v) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+            },
+            .None => {},
+          }
+          i += 3
+        } else {
+          if let .Err(_) = out.push(c) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+          i++
+        }
+      }
+      return .Ok(out)
+    },
+  }
+}
+
+pub fn parseQueryPairs(a: AllocRef, query: str) -> Result<Vec<StrPair>, Error> {
+  var out = Vec<StrPair>.new(a)
+  if (query.len == 0) return .Ok(out)
+  var pos: usize = 0
+  while (pos <= query.len) {
+    var end = query.len
+    match text.findByte(query, '&', pos) {
+      .Some(amp) => { end = amp },
+      .None => {},
+    }
+    var seg = query[pos..end]
+    if (seg.len > 0) {
+      var rawKey = seg
+      var rawVal: str = ""
+      match text.findByte(seg, '=', 0) {
+        .Some(eq) => {
+          rawKey = seg[..eq]
+          rawVal = seg[eq + 1..]
+        },
+        .None => {},
+      }
+      var k = try decodeFormIntoBuf(a, rawKey)
+      var v = try decodeFormIntoBuf(a, rawVal)
+      var pair: StrPair = { .key = k, .val = v }
+      if let .Err(_) = out.push(pair) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+    }
+    if (end == query.len) break
+    pos = end + 1
+  }
+  return .Ok(out)
+}
+
+fn findHeaderIgnoreCase(headers: &[StrPair], name: str) -> Option<usize> {
+  for (var i: usize = 0; i < headers.len; i++) {
+    if (text.eqIgnoreAsciiCase(headers[i].key.asStr(), name)) return .Some(i)
+  }
+  return .None
+}
+
+// --- Bracket-notation URL-encoded form parser (matching upstream input.rs) ---
+enum FormKind : u8 { Text, List, Map }
+
+owned struct FormNode {
+  pub kind: FormKind,
+  pub text: ByteBuf,
+  pub list: Vec<u32>,
+  pub mapKeys: Vec<ByteBuf>,
+  pub mapVals: Vec<u32>,
+}
+
+owned struct FormArena {
+  pub alloc: AllocRef,
+  pub nodes: Vec<FormNode>,
+}
+
+impl FormArena {
+  fn newNode(self: &mut Self, kind: FormKind) -> Result<u32, Error> {
+    var idx = @cast<u32>(self.nodes.len())
+    var n: FormNode = {
+      .kind = kind,
+      .text = ByteBuf.new(self.alloc),
+      .list = Vec<u32>.new(self.alloc),
+      .mapKeys = Vec<ByteBuf>.new(self.alloc),
+      .mapVals = Vec<u32>.new(self.alloc),
+    }
+    if let .Err(_) = self.nodes.push(n) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+    return .Ok(idx)
+  }
+
+  fn mapFind(self: &Self, nodeId: u32, key: str) -> Option<usize> {
+    var node = &self.nodes.asSlice()[@cast<usize>(nodeId)]
+    for (var i: usize = 0; i < node.mapKeys.len(); i++) {
+      if (node.mapKeys.asSlice()[i].eqStr(key)) return .Some(i)
+    }
+    return .None
+  }
+
+  fn ensureMap(self: &mut Self, nodeId: u32) {
+    var node = &mut self.nodes.asMutSlice()[@cast<usize>(nodeId)]
+    if (node.kind != FormKind.Map) {
+      node.kind = FormKind.Map
+      node.text.clear()
+      node.list.clear()
+      node.mapKeys.clear()
+      node.mapVals.clear()
+    }
+  }
+
+  fn insertField(self: &mut Self, nodeId: u32, segments: &[ByteBuf], segIdx: usize, value: str) -> Result<bool, Error> {
+    var seg = segments[segIdx].asStr()
+    var isLast = (segIdx + 1 >= segments.len)
+    if (seg.len == 0) {
+      var itemId: u32 = 0
+      if (isLast) {
+        itemId = try self.newNode(FormKind.Text)
+        if let .Err(_) = self.nodes.asMutSlice()[@cast<usize>(itemId)].text.pushStr(value) {
+          return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+        }
+      } else {
+        itemId = try self.newNode(FormKind.Text)
+        _ = try self.insertField(itemId, segments, segIdx + 1, value)
+      }
+      var target = &mut self.nodes.asMutSlice()[@cast<usize>(nodeId)]
+      if (target.kind != FormKind.List) {
+        target.kind = FormKind.List
+        target.text.clear()
+        target.list.clear()
+        target.mapKeys.clear()
+        target.mapVals.clear()
+      }
+      if let .Err(_) = target.list.push(itemId) {
+        return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+      }
+      return .Ok(true)
+    }
+
+    self.ensureMap(nodeId)
+    var existing = self.mapFind(nodeId, seg)
+    if (isLast) {
+      var leafId = try self.newNode(FormKind.Text)
+      if let .Err(_) = self.nodes.asMutSlice()[@cast<usize>(leafId)].text.pushStr(value) {
+        return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+      }
+      match existing {
+        .Some(pos) => {
+          self.nodes.asMutSlice()[@cast<usize>(nodeId)].mapVals.asMutSlice()[pos] = leafId
+        },
+        .None => {
+          var kBuf = try copyBuf(self.alloc, seg)
+          var target = &mut self.nodes.asMutSlice()[@cast<usize>(nodeId)]
+          if let .Err(_) = target.mapKeys.push(kBuf) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+          if let .Err(_) = target.mapVals.push(leafId) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+        },
+      }
+      return .Ok(true)
+    }
+
+    var childId: u32 = 0
+    match existing {
+      .Some(pos) => {
+        childId = self.nodes.asSlice()[@cast<usize>(nodeId)].mapVals.asSlice()[pos]
+      },
+      .None => {
+        childId = try self.newNode(FormKind.Text)
+        var kBuf = try copyBuf(self.alloc, seg)
+        var target = &mut self.nodes.asMutSlice()[@cast<usize>(nodeId)]
+        if let .Err(_) = target.mapKeys.push(kBuf) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+        if let .Err(_) = target.mapVals.push(childId) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+      },
+    }
+    return self.insertField(childId, segments, segIdx + 1, value)
+  }
+
+  fn emitToJDoc(self: &Self, nodeId: u32, doc: &mut JDoc) -> Result<u32, Error> {
+    var node = &self.nodes.asSlice()[@cast<usize>(nodeId)]
+    return match node.kind {
+      .Text => match doc.strVal(node.text.asStr()) {
+        .Ok(id) => .Ok(id),
+        .Err(e) => .Err(Error.fromAlloc(self.alloc, e)),
+      },
+      .List => {
+        var arrId = match doc.array() {
+          .Ok(id) => id,
+          .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+        }
+        for (var i: usize = 0; i < node.list.len(); i++) {
+          var cid = try self.emitToJDoc(node.list.asSlice()[i], doc)
+          match doc.arrPush(arrId, cid) {
+            .Ok(_) => {},
+            .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+          }
+        }
+        return .Ok(arrId)
+      },
+      .Map => {
+        var objId = match doc.object() {
+          .Ok(id) => id,
+          .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+        }
+        for (var i: usize = 0; i < node.mapKeys.len(); i++) {
+          var cid = try self.emitToJDoc(node.mapVals.asSlice()[i], doc)
+          match doc.objSet(objId, node.mapKeys.asSlice()[i].asStr(), cid) {
+            .Ok(_) => {},
+            .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+          }
+        }
+        return .Ok(objId)
+      },
+    }
+  }
+}
+
+fn splitFormKeySegments(a: AllocRef, key: str) -> Result<Option<Vec<ByteBuf>>, Error> {
+  var out = Vec<ByteBuf>.new(a)
+  match text.findByte(key, '[', 0) {
+    .None => {
+      var b = try copyBuf(a, key)
+      if let .Err(_) = out.push(b) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+      return .Ok(.Some(out))
+    },
+    .Some(bracket) => {
+      var first = try copyBuf(a, key[..bracket])
+      if let .Err(_) = out.push(first) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+      var rest = key[bracket..]
+      while (rest.len > 0 && rest[0] == '[') {
+        var inner = rest[1..]
+        match text.findByte(inner, ']', 0) {
+          .None => { break },
+          .Some(end) => {
+            if (out.len() > MAX_FORM_NESTING) return .Ok(.None)
+            var seg = try copyBuf(a, inner[..end])
+            if let .Err(_) = out.push(seg) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+            rest = inner[end + 1..]
+          },
+        }
+      }
+      return .Ok(.Some(out))
+    },
+  }
+}
+
+/// Parses an `application/x-www-form-urlencoded` payload into a `JDoc` keeping all
+/// scalar values as JSON strings (`views=12` -> `"12"`).
+pub fn parseFormIntoJDoc(a: AllocRef, body: str, maxFields: usize) -> Result<JDoc, Error> {
+  var pairs = try parseQueryPairs(a, body)
+  if (pairs.len() > maxFields) {
+    return .Err(Error.fromKind(a, AppError.PayloadTooLarge, "the form has too many fields (`SERVER_MAX_INPUT_VARS`)"))
+  }
+  var arena: FormArena = { .alloc = a, .nodes = Vec<FormNode>.new(a) }
+  var rootIdx = try arena.newNode(FormKind.Map)
+  for (var i: usize = 0; i < pairs.len(); i++) {
+    var k = pairs.asSlice()[i].key.asStr()
+    var v = pairs.asSlice()[i].val.asStr()
+    var segsOpt = try splitFormKeySegments(a, k)
+    match segsOpt {
+      .Some(segs) => {
+        if (segs.len() > 0 && segs.asSlice()[0].len() > 0) {
+          _ = try arena.insertField(rootIdx, segs.asSlice(), 0, v)
+        }
+      },
+      .None => {},
+    }
+  }
+  var doc = JDoc.new(a)
+  var root = try arena.emitToJDoc(rootIdx, &mut doc)
+  doc.setRoot(root)
+  return .Ok(doc)
+}
+
+fn pathExcepted(except: &[ByteBuf], path: str) -> bool {
+  for (var i: usize = 0; i < except.len; i++) {
+    if (strResembles(path, except[i].asStr())) return true
+  }
+  return false
+}
+
+fn applySingleTransformToNode(a: AllocRef, doc: &mut JDoc, nodeId: u32, path: str, tr: &InputTransform) -> Result<bool, Error> {
+  if (nodeId == JNONE) return .Ok(true)
+  var kind = doc.kindOf(nodeId)
+  if (kind == JKind.Object) {
+    var count = doc.objLen(nodeId)
+    for (var i: usize = 0; i < count; i++) {
+      var entry = match doc.objEntry(nodeId, i) {
+        .Some(e) => e,
+        .None => { continue },
+      }
+      var k = entry.key
+      var childId = entry.val
+      var childPath = ByteBuf.new(a)
+      if (path.len > 0) {
+        _ = childPath.pushStr(path)
+        _ = childPath.push('.')
+      }
+      if let .Err(_) = childPath.pushStr(k) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+      _ = try applySingleTransformToNode(a, doc, childId, childPath.asStr(), tr)
+    }
+    return .Ok(true)
+  }
+  if (kind == JKind.Array) {
+    var count = doc.arrLen(nodeId)
+    for (var i: usize = 0; i < count; i++) {
+      var childId = doc.arrGet(nodeId, i)
+      var childPath = ByteBuf.new(a)
+      if (path.len > 0) {
+        _ = childPath.pushStr(path)
+        _ = childPath.push('.')
+      }
+      if let .Err(_) = childPath.pushU64(@cast<u64>(i)) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+      _ = try applySingleTransformToNode(a, doc, childId, childPath.asStr(), tr)
+    }
+    return .Ok(true)
+  }
+  if (tr.kind == TRANSFORM_TRIM_STRINGS) {
+    if (kind == JKind.Str && !pathExcepted(tr.except.asSlice(), path)) {
+      var s = doc.nodeStr(nodeId)
+      var trimmed = trimNullAndWs(s)
+      if (trimmed.len != s.len) {
+        var copyTrimmed = try copyBuf(a, trimmed)
+        match doc.setNodeStr(nodeId, copyTrimmed.asStr()) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+        }
+      }
+    }
+  } else if (tr.kind == TRANSFORM_EMPTY_TO_NULL) {
+    if (kind == JKind.Str && doc.nodeStr(nodeId).len == 0 && !pathExcepted(tr.except.asSlice(), path)) {
+      doc.setNodeToNull(nodeId)
+    }
+  } else if (tr.kind == TRANSFORM_CUSTOM) {
+    match tr.customFn {
+      .Some(fnPtr) => { fnPtr(tr.ctx, path, doc, nodeId) },
+      .None => {},
+    }
+  }
+  return .Ok(true)
+}
+
+fn applyTransformsToDoc(a: AllocRef, doc: &mut JDoc, transforms: &[InputTransform]) -> Result<bool, Error> {
+  var root = doc.rootId()
+  if (root == JNONE) return .Ok(true)
+  for (var i: usize = 0; i < transforms.len; i++) {
+    _ = try applySingleTransformToNode(a, doc, root, "", &transforms[i])
+  }
+  return .Ok(true)
+}
+
+struct WeightedMedia {
+  mediaStart: usize,
+  mediaLen: usize,
+  quality: f64,
+  order: usize,
+}
+
+impl Request {
+  pub fn new(a: AllocRef, methodStr: str, target: str, headers: Vec<StrPair>, body: ByteBuf) -> Result<Self, Error> {
+    var parts = parseTargetParts(target)
+    var schemeRaw = parts.scheme
+    var authorityRaw = parts.authority
+    var pathRaw = parts.path
+    var queryRaw = parts.query
+
+    var mBuf = try copyBuf(a, methodStr)
+    var qBuf = try copyBuf(a, queryRaw)
+    var pBuf = try copyBuf(a, pathRaw)
+    var qParams = try parseQueryPairs(a, queryRaw)
+
+    // Parse all Cookie headers into request cookies.
+    var cookies = Vec<StrPair>.new(a)
+    for (var i: usize = 0; i < headers.len(); i++) {
+      if (text.eqIgnoreAsciiCase(headers.asSlice()[i].key.asStr(), "cookie")) {
+        var parsed = match parseCookieHeader(a, headers.asSlice()[i].val.asStr()) {
+          .Ok(v) => v,
+          .Err(_) => { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) },
+        }
+        var slice = parsed.asSlice()
+        for (var j: usize = 0; j < slice.len; j++) {
+          var ck = try copyBuf(a, slice[j].key.asStr())
+          var cv = try copyBuf(a, slice[j].val.asStr())
+          var pair: StrPair = { .key = ck, .val = cv }
+          if let .Err(_) = cookies.push(pair) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+        }
+      }
+    }
+
+    var schemeVal: str = schemeRaw.len > 0 ? schemeRaw : "http"
+    var hostVal: str = "localhost"
+    match findHeaderIgnoreCase(headers.asSlice(), "host") {
+      .Some(idx) => {
+        var hv = headers.asSlice()[idx].val.asStr()
+        if (isValidHostHeader(hv)) hostVal = hv
+      },
+      .None => {
+        if (authorityRaw.len > 0 && isValidHostHeader(authorityRaw)) hostVal = authorityRaw
+      },
+    }
+
+    var req: Request = {
+      .alloc = a,
+      .method = parseMethod(methodStr),
+      .methodStr = mBuf,
+      .scheme = try copyBufLower(a, schemeVal),
+      .host = try copyBuf(a, hostVal),
+      .path = pBuf,
+      .query = qBuf,
+      .headers = headers,
+      .cookies = cookies,
+      .queryParams = qParams,
+      .body = body,
+      .routeParams = Vec<StrPair>.new(a),
+      .routeName = emptyBuf(a),
+      .routeGroup = emptyBuf(a),
+      .inputJson = .None,
+      .bodyLoaded = false,
+      .maxBody = .Some(DEFAULT_MAX_BODY_BYTES),
+      .transforms = Vec<InputTransform>.new(a),
+      .extensions = StrMap<ExtSlot>.new(a),
+      .authUserId = .None,
+      .authUserName = emptyBuf(a),
+      .authUserEmail = emptyBuf(a),
+      .authTokenName = emptyBuf(a),
+      .authTokenAbilities = emptyBuf(a),
+      .clientIp = try copyBuf(a, "0.0.0.0"),
+      .peerIp = try copyBuf(a, "0.0.0.0"),
+      .skipTrim = false,
+    }
+    return .Ok(req)
+  }
+
+  /// Update scheme/host from forwarded headers (after TrustProxies has run).
+  pub fn refreshOriginFromHeaders(self: &mut Self) -> Result<bool, Error> {
+    var scheme: str = "http"
+    match self.header("x-forwarded-proto") {
+      .Some(raw) => {
+        match firstForwardedValue(raw) {
+          .Some(p) => {
+            if (text.eqIgnoreAsciiCase(p, "http") || text.eqIgnoreAsciiCase(p, "https")) {
+              scheme = p
+            }
+          },
+          .None => {},
+        }
+      },
+      .None => {},
+    }
+    self.scheme = try copyBufLower(self.alloc, scheme)
+
+    var host: str = "localhost"
+    var found = false
+    match self.header("x-forwarded-host") {
+      .Some(raw) => {
+        match firstForwardedValue(raw) {
+          .Some(fh) => {
+            if (isValidHostHeader(fh)) {
+              host = fh
+              found = true
+            }
+          },
+          .None => {},
+        }
+      },
+      .None => {},
+    }
+    if (!found) {
+      match self.header("host") {
+        .Some(hv) => {
+          if (isValidHostHeader(hv)) {
+            host = hv
+            found = true
+          }
+        },
+        .None => {},
+      }
+    }
+    if (!found && self.host.len() > 0 && isValidHostHeader(self.host.asStr())) {
+      return .Ok(true)
+    }
+    self.host = try copyBuf(self.alloc, host)
+    return .Ok(true)
+  }
+
+  pub fn setMethod(self: &mut Self, m: HttpMethod) -> Result<bool, Error> {
+    self.method = m
+    self.methodStr = try copyBuf(self.alloc, methodName(m))
+    return .Ok(true)
+  }
+
+  pub fn header(self: &Self, name: str) -> Option<str> {
+    return match findHeaderIgnoreCase(self.headers.asSlice(), name) {
+      .Some(idx) => .Some(self.headers.asSlice()[idx].val.asStr()),
+      .None => .None,
+    }
+  }
+
+  pub fn hasHeader(self: &Self, name: str) -> bool {
+    return match findHeaderIgnoreCase(self.headers.asSlice(), name) {
+      .Some(_) => true,
+      .None => false,
+    }
+  }
+
+  pub fn setHeader(self: &mut Self, name: str, val: str) -> Result<bool, Error> {
+    var lower = try copyBufLower(self.alloc, name)
+    var vBuf = try copyBuf(self.alloc, val)
+    var replaced = false
+    var i: usize = 0
+    while (i < self.headers.len()) {
+      if (text.eqIgnoreAsciiCase(self.headers.asSlice()[i].key.asStr(), name)) {
+        if (!replaced) {
+          var kClone = match lower.clone(self.alloc) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+          }
+          var vClone = match vBuf.clone(self.alloc) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+          }
+          var p: StrPair = { .key = kClone, .val = vClone }
+          self.headers.asMutSlice()[i] = p
+          replaced = true
+          i++
+        } else {
+          _ = self.headers.remove(i)
+        }
+      } else {
+        i++
+      }
+    }
+    if (!replaced) {
+      var p: StrPair = { .key = lower, .val = vBuf }
+      if let .Err(_) = self.headers.push(p) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+    }
+    return .Ok(true)
+  }
+
+  pub fn addHeader(self: &mut Self, name: str, val: str) -> Result<bool, Error> {
+    var k = try copyBufLower(self.alloc, name)
+    var v = try copyBuf(self.alloc, val)
+    var p: StrPair = { .key = k, .val = v }
+    if let .Err(_) = self.headers.push(p) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+    return .Ok(true)
+  }
+
+  pub fn removeHeader(self: &mut Self, name: str) {
+    var i: usize = 0
+    while (i < self.headers.len()) {
+      if (text.eqIgnoreAsciiCase(self.headers.asSlice()[i].key.asStr(), name)) {
+        _ = self.headers.remove(i)
+      } else {
+        i++
+      }
+    }
+  }
+
+  pub fn cookie(self: &Self, name: str) -> Option<str> {
+    for (var i: usize = 0; i < self.cookies.len(); i++) {
+      if (text.eq(self.cookies.asSlice()[i].key.asStr(), name)) {
+        return .Some(self.cookies.asSlice()[i].val.asStr())
+      }
+    }
+    return .None
+  }
+
+  pub fn setCookieValue(self: &mut Self, name: str, val: str) -> Result<bool, Error> {
+    for (var i: usize = 0; i < self.cookies.len(); i++) {
+      if (text.eq(self.cookies.asSlice()[i].key.asStr(), name)) {
+        var v = try copyBuf(self.alloc, val)
+        self.cookies.asMutSlice()[i].val = v
+        return .Ok(true)
+      }
+    }
+    var k = try copyBuf(self.alloc, name)
+    var v = try copyBuf(self.alloc, val)
+    var p: StrPair = { .key = k, .val = v }
+    if let .Err(_) = self.cookies.push(p) { return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")) }
+    return .Ok(true)
+  }
+
+  pub fn param(self: &Self, name: str) -> Option<str> {
+    for (var i: usize = 0; i < self.routeParams.len(); i++) {
+      if (text.eq(self.routeParams.asSlice()[i].key.asStr(), name)) {
+        return .Some(self.routeParams.asSlice()[i].val.asStr())
+      }
+    }
+    return .None
+  }
+
+  /// Last value of query parameter `name` (matches upstream `Request::query_param`).
+  pub fn queryParam(self: &Self, name: str) -> Option<str> {
+    var i = self.queryParams.len()
+    while (i > 0) {
+      i--
+      if (text.eq(self.queryParams.asSlice()[i].key.asStr(), name)) {
+        return .Some(self.queryParams.asSlice()[i].val.asStr())
+      }
+    }
+    return .None
+  }
+
+  pub fn bodyKind(self: &Self) -> BodyKind {
+    var ct = match self.header("content-type") {
+      .Some(v) => v,
+      .None => { return BodyKind.Other },
+    }
+    var semi = ct
+    match text.findByte(ct, ';', 0) {
+      .Some(idx) => { semi = ct[..idx] },
+      .None => {},
+    }
+    var media = text.trimAscii(semi)
+    if (text.eqIgnoreAsciiCase(media, "application/json")) return BodyKind.Json
+    if (text.eqIgnoreAsciiCase(media, "application/x-www-form-urlencoded")) return BodyKind.Form
+    if (text.eqIgnoreAsciiCase(media, "multipart/form-data")) return BodyKind.Multipart
+    if (media.len > 5 && text.eqIgnoreAsciiCase(media[media.len - 5..], "+json")) return BodyKind.Json
+    return BodyKind.Other
+  }
+
+  pub fn origin(self: &Self, a: AllocRef) -> Result<ByteBuf, Error> {
+    var out = ByteBuf.new(a)
+    if let .Err(_) = out.pushStr(self.scheme.asStr()) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+    if let .Err(_) = out.pushStr("://") { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+    if let .Err(_) = out.pushStr(self.host.asStr()) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+    return .Ok(out)
+  }
+
+  pub fn hostOnly(self: &Self) -> str {
+    return hostOfUrl(self.host.asStr())
+  }
+
+  pub fn url(self: &Self, a: AllocRef) -> Result<ByteBuf, Error> {
+    var out = try self.origin(a)
+    if let .Err(_) = out.pushStr(self.path.asStr()) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+    return .Ok(out)
+  }
+
+  pub fn fullUrl(self: &Self, a: AllocRef) -> Result<ByteBuf, Error> {
+    var out = try self.url(a)
+    if (self.query.len() > 0) {
+      if let .Err(_) = out.push('?') { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+      if let .Err(_) = out.pushStr(self.query.asStr()) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+    }
+    return .Ok(out)
+  }
+
+  pub fn resembles(self: &Self, pattern: str) -> bool {
+    return strResembles(trimAsciiSlashes(self.path.asStr()), trimAsciiSlashes(pattern))
+  }
+
+  pub fn bearerToken(self: &Self) -> Option<str> {
+    var auth = match self.header("authorization") {
+      .Some(v) => v,
+      .None => { return .None },
+    }
+    var sp = match text.findByte(auth, ' ', 0) {
+      .Some(idx) => idx,
+      .None => { return .None },
+    }
+    var scheme = auth[..sp]
+    if (!text.eqIgnoreAsciiCase(scheme, "bearer")) return .None
+    var token = text.trimAscii(auth[sp + 1..])
+    if (token.len == 0) return .None
+    return .Some(token)
+  }
+
+  pub fn ajax(self: &Self) -> bool {
+    return match self.header("x-requested-with") {
+      .Some(v) => text.eq(v, "XMLHttpRequest"),
+      .None => false,
+    }
+  }
+
+  /// Returns true if the highest-quality `Accept` media type contains `/json` or `+json`.
+  pub fn wantsJson(self: &Self) -> bool {
+    var bestQ: f64 = -1.0
+    var bestIsJson = false
+    var found = false
+    for (var i: usize = 0; i < self.headers.len(); i++) {
+      if (!text.eqIgnoreAsciiCase(self.headers.asSlice()[i].key.asStr(), "accept")) continue
+      var hdr = self.headers.asSlice()[i].val.asStr()
+      var pos: usize = 0
+      while (pos <= hdr.len) {
+        var end = hdr.len
+        match text.findByte(hdr, ',', pos) {
+          .Some(c) => { end = c },
+          .None => {},
+        }
+        var item = hdr[pos..end]
+        var media = item
+        var params: str = ""
+        match text.findByte(item, ';', 0) {
+          .Some(s) => {
+            media = item[..s]
+            params = item[s + 1..]
+          },
+          .None => {},
+        }
+        media = text.trimAscii(media)
+        if (media.len > 0) {
+          var q: f64 = 1.0
+          var pPos: usize = 0
+          while (pPos <= params.len) {
+            var pEnd = params.len
+            match text.findByte(params, ';', pPos) {
+              .Some(ps) => { pEnd = ps },
+              .None => {},
+            }
+            var param = text.trimAscii(params[pPos..pEnd])
+            match text.findByte(param, '=', 0) {
+              .Some(eq) => {
+                var pk = text.trimAscii(param[..eq])
+                var pv = text.trimAscii(param[eq + 1..])
+                if (text.eqIgnoreAsciiCase(pk, "q")) {
+                  match parseF64Simple(pv) {
+                    .Some(qv) => { q = qv },
+                    .None => {},
+                  }
+                }
+              },
+              .None => {},
+            }
+            if (pEnd == params.len) break
+            pPos = pEnd + 1
+          }
+          if (q > 0.0 && (!found || q > bestQ)) {
+            found = true
+            bestQ = q
+            var low = asciiLower(self.alloc, media)
+            match low {
+              .Ok(b) => {
+                var s = b.asStr()
+                var hasSlashJson = match text.findStr(s, "/json", 0) { .Some(_) => true, .None => false }
+                var hasPlusJson = match text.findStr(s, "+json", 0) { .Some(_) => true, .None => false }
+                bestIsJson = hasSlashJson || hasPlusJson
+              },
+              .Err(_) => {},
+            }
+          }
+        }
+        if (end == hdr.len) break
+        pos = end + 1
+      }
+    }
+    return found && bestIsJson
+  }
+
+  fn acceptsAnythingFirst(self: &Self) -> bool {
+    var bestQ: f64 = -1.0
+    var bestIsAny = true
+    var found = false
+    for (var i: usize = 0; i < self.headers.len(); i++) {
+      if (!text.eqIgnoreAsciiCase(self.headers.asSlice()[i].key.asStr(), "accept")) continue
+      var hdr = self.headers.asSlice()[i].val.asStr()
+      var pos: usize = 0
+      while (pos <= hdr.len) {
+        var end = hdr.len
+        match text.findByte(hdr, ',', pos) {
+          .Some(c) => { end = c },
+          .None => {},
+        }
+        var item = hdr[pos..end]
+        var media = item
+        var params: str = ""
+        match text.findByte(item, ';', 0) {
+          .Some(s) => {
+            media = item[..s]
+            params = item[s + 1..]
+          },
+          .None => {},
+        }
+        media = text.trimAscii(media)
+        if (media.len > 0) {
+          var q: f64 = 1.0
+          var pPos: usize = 0
+          while (pPos <= params.len) {
+            var pEnd = params.len
+            match text.findByte(params, ';', pPos) {
+              .Some(ps) => { pEnd = ps },
+              .None => {},
+            }
+            var param = text.trimAscii(params[pPos..pEnd])
+            match text.findByte(param, '=', 0) {
+              .Some(eq) => {
+                var pk = text.trimAscii(param[..eq])
+                var pv = text.trimAscii(param[eq + 1..])
+                if (text.eqIgnoreAsciiCase(pk, "q")) {
+                  match parseF64Simple(pv) {
+                    .Some(qv) => { q = qv },
+                    .None => {},
+                  }
+                }
+              },
+              .None => {},
+            }
+            if (pEnd == params.len) break
+            pPos = pEnd + 1
+          }
+          if (q > 0.0 && (!found || q > bestQ)) {
+            found = true
+            bestQ = q
+            bestIsAny = text.eq(media, "*/*") || text.eq(media, "*")
+          }
+        }
+        if (end == hdr.len) break
+        pos = end + 1
+      }
+    }
+    return bestIsAny
+  }
+
+  /// Matches upstream `crates/http/src/routing/request.rs::expects_json`.
+  pub fn expectsJson(self: &Self) -> bool {
+    if (text.eq(self.routeGroup.asStr(), "api") || text.startsWith(self.path.asStr(), "/api/")) {
+      return true
+    }
+    if (self.wantsJson()) return true
+    if (self.ajax() && !self.hasHeader("x-inertia") && self.acceptsAnythingFirst()) {
+      return true
+    }
+    return false
+  }
+
+  /// Adds a deferred input transform; if input is already materialized, applies it immediately.
+  pub fn addTransform(self: &mut Self, tr: InputTransform) -> Result<bool, Error> {
+    match &mut self.inputJson {
+      .Some(doc) => {
+        var root = doc.rootId()
+        if (root != JNONE) {
+          _ = try applySingleTransformToNode(self.alloc, doc, root, "", &tr)
+        }
+      },
+      .None => {},
+    }
+    if let .Err(_) = self.transforms.push(tr) {
+      return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+    }
+    return .Ok(true)
+  }
+
+  fn checkBodyLimit(self: &Self) -> Result<bool, Error> {
+    match self.maxBody {
+      .Some(limit) => {
+        if (self.body.len() > limit) {
+          return .Err(Error.fromKind(self.alloc, AppError.PayloadTooLarge, "The request body is too large."))
+        }
+      },
+      .None => {},
+    }
+    return .Ok(true)
+  }
+
+  /// Lazily parses JSON or `application/x-www-form-urlencoded` body input and applies
+  /// deferred transforms (`TrimStrings`, `ConvertEmptyStringsToNull`) in order.
+  pub fn loadInput(self: &mut Self) -> Result<&JDoc, Error> {
+    _ = try self.checkBodyLimit()
+    if (self.bodyLoaded) {
+      match &self.inputJson {
+        .Some(d) => { return .Ok(d) },
+        .None => {},
+      }
+    }
+
+    var kind = self.bodyKind()
+    var raw = self.body.asStr()
+    var doc = JDoc.new(self.alloc)
+    if (kind == BodyKind.Json) {
+      var trimmed = text.trimAscii(raw)
+      if (trimmed.len > 0) {
+        doc = try JDoc.parse(self.alloc, trimmed)
+      } else {
+        var obj = match doc.object() {
+          .Ok(id) => id,
+          .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+        }
+        doc.setRoot(obj)
+      }
+    } else if (kind == BodyKind.Form) {
+      doc = try parseFormIntoJDoc(self.alloc, raw, DEFAULT_MAX_INPUT_VARS)
+    } else {
+      var obj = match doc.object() {
+        .Ok(id) => id,
+        .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+      }
+      doc.setRoot(obj)
+    }
+
+    if (!self.skipTrim && self.transforms.len() > 0) {
+      _ = try applyTransformsToDoc(self.alloc, &mut doc, self.transforms.asSlice())
+    } else if (self.skipTrim) {
+      // Even if skipTrim is set, run non-trim transforms (ConvertEmptyStringsToNull, custom).
+      for (var i: usize = 0; i < self.transforms.len(); i++) {
+        if (self.transforms.asSlice()[i].kind != TRANSFORM_TRIM_STRINGS) {
+          var rId = doc.rootId()
+          _ = try applySingleTransformToNode(self.alloc, &mut doc, rId, "", &self.transforms.asSlice()[i])
+        }
+      }
+    }
+
+    self.inputJson = .Some(doc)
+    self.bodyLoaded = true
+    return match &self.inputJson {
+      .Some(d) => .Ok(d),
+      .None => .Err(Error.internal(self.alloc, "failed to load input")),
+    }
+  }
+
+  /// Reads a top-level string field from loaded (or lazily loaded) input.
+  pub fn topLevelString(self: &mut Self, name: str) -> Result<Option<ByteBuf>, Error> {
+    var a = self.alloc
+    var doc = try self.loadInput()
+    var root = doc.rootId()
+    if (root == JNONE || doc.kindOf(root) != JKind.Object) return .Ok(.None)
+    var child = doc.get(root, name)
+    if (child == JNONE || doc.kindOf(child) != JKind.Str) return .Ok(.None)
+    return .Ok(.Some(try copyBuf(a, doc.nodeStr(child))))
+  }
+
+  pub fn setExtensionRaw(self: &mut Self, key: str, ptr: *void, dropFn: *fn(*void, AllocRef), alloc: AllocRef) -> Result<bool, Error> {
+    var slot: ExtSlot = { .ptr = ptr, .dropFn = dropFn, .alloc = alloc }
+    return match self.extensions.insert(key, slot) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")),
+    }
+  }
+
+  pub fn extensionRaw(self: &Self, key: str) -> Option<*void> {
+    return match self.extensions.get(key) {
+      .Some(slot) => .Some(slot.ptr),
+      .None => .None,
+    }
+  }
+
+  pub fn removeExtensionRaw(self: &mut Self, key: str) -> Option<ExtSlot> {
+    return self.extensions.remove(key)
+  }
+}

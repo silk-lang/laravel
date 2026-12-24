@@ -1,0 +1,834 @@
+// Arena-backed mutable JSON DOM supporting builders, cloning, dot lookup, and exact/sorted/Inertia serialization.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.json { JsonDoc, JsonId, JsonKind, writeJsonFloat }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.schema.json { JsonBufWriter, bufWriteByte, bufWriteEscapedStr, bufWriteStr }
+import std.text { eq, parseUsize }
+import core.error { Error }
+
+pub const JNONE: u32 = 0xFFFFFFFF
+
+pub enum JKind : u8 {
+  Null,
+  Bool,
+  Int,
+  Float,
+  Str,
+  Array,
+  Object,
+}
+
+pub struct JNode {
+  pub kind: JKind,
+  pub bval: bool,
+  pub ival: i64,
+  pub fval: f64,
+  pub sStart: usize,
+  pub sLen: usize,
+  pub kStart: usize,
+  pub kLen: usize,
+  pub first: u32,
+  /// The last child of an array, so appending does not walk the list.
+  pub last: u32,
+  pub count: u32,
+  pub next: u32,
+}
+
+pub struct JEntry {
+  pub key: str,
+  pub val: u32,
+}
+
+fn makeJNode(kind: JKind) -> JNode {
+  return JNode {
+    .kind = kind,
+    .bval = false,
+    .ival = 0,
+    .fval = 0.0,
+    .sStart = 0,
+    .sLen = 0,
+    .kStart = 0,
+    .kLen = 0,
+    .first = JNONE,
+    .last = JNONE,
+    .count = 0,
+    .next = JNONE,
+  }
+}
+
+fn sliceFrom(buf: &ByteBuf, start: usize, len: usize) -> str {
+  if (len == 0) {
+    return ""
+  }
+  var all = buf.asStr()
+  if (start > all.len || len > all.len - start) {
+    return ""
+  }
+  return all[start..start + len]
+}
+
+fn strLt(a: str, b: str) -> bool {
+  var minLen = (a.len < b.len) ? a.len : b.len
+  for (var i: usize = 0; i < minLen; i++) {
+    if (a[i] != b[i]) {
+      return a[i] < b[i]
+    }
+  }
+  return a.len < b.len
+}
+
+fn hexDigitLower(n: u8) -> u8 {
+  if (n < 10) {
+    return @cast<u8>('0' + n)
+  }
+  return @cast<u8>('a' + (n - 10))
+}
+
+fn bufWriteInertiaEscapedStr<'a>(a: AllocRef, w: &mut JsonBufWriter<'a>, s: str) -> Result<bool, Error> {
+  match bufWriteByte(w, '"') { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  var runStart: usize = 0
+  for (var i: usize = 0; i < s.len; i++) {
+    var c = s[i]
+    if (c == '"' || c == '\\' || c < 0x20 || c == '<' || c == '>' || c == '/') {
+      if (i > runStart) {
+        match bufWriteStr(w, s[runStart..i]) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+      }
+      var esc: str = ""
+      if (c == '"') { esc = "\\\"" }
+      else if (c == '\\') { esc = "\\\\" }
+      else if (c == 0x08) { esc = "\\b" }
+      else if (c == 0x0C) { esc = "\\f" }
+      else if (c == '\n') { esc = "\\n" }
+      else if (c == '\r') { esc = "\\r" }
+      else if (c == '\t') { esc = "\\t" }
+      else if (c == '<') { esc = "\\u003c" }
+      else if (c == '>') { esc = "\\u003e" }
+      else if (c == '/') { esc = "\\/" }
+      if (esc.len > 0) {
+        match bufWriteStr(w, esc) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+      } else {
+        match bufWriteStr(w, "\\u00") { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+        match bufWriteByte(w, hexDigitLower(@cast<u8>((c >> 4) & 0x0F))) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+        match bufWriteByte(w, hexDigitLower(@cast<u8>(c & 0x0F))) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+      }
+      runStart = i + 1
+    }
+  }
+  if (s.len > runStart) {
+    match bufWriteStr(w, s[runStart..]) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  }
+  match bufWriteByte(w, '"') { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  return .Ok(true)
+}
+
+pub owned struct JDoc {
+  alloc: AllocRef,
+  pub nodes: Vec<JNode>,
+  pub strings: ByteBuf,
+  pub root: u32,
+}
+
+impl JDoc {
+  pub fn new(a: AllocRef) -> Self {
+    return JDoc {
+      .alloc = a,
+      .nodes = Vec<JNode>.new(a),
+      .strings = ByteBuf.new(a),
+      .root = JNONE,
+    }
+  }
+
+  pub fn withCapacity(a: AllocRef, nodeCap: usize, strCap: usize) -> Result<Self, AllocError> {
+    return .Ok(JDoc {
+      .alloc = a,
+      .nodes = try Vec<JNode>.withCapacity(a, nodeCap),
+      .strings = try ByteBuf.withCapacity(a, strCap),
+      .root = JNONE,
+    })
+  }
+
+  pub fn clear(self: &mut Self) {
+    self.nodes.clear()
+    self.strings.clear()
+    self.root = JNONE
+  }
+
+  pub fn setRoot(self: &mut Self, id: u32) {
+    self.root = id
+  }
+
+  pub fn rootId(self: &Self) -> u32 {
+    return self.root
+  }
+
+  fn pushNode(self: &mut Self, node: JNode) -> Result<u32, AllocError> {
+    if (self.nodes.len() >= 0xFFFFFFFEusize) {
+      return .Err(.Overflow)
+    }
+    var idx = @cast<u32>(self.nodes.len())
+    try self.nodes.push(node)
+    return .Ok(idx)
+  }
+
+  fn internStr(self: &mut Self, s: str) -> Result<usize, AllocError> {
+    var start = self.strings.len()
+    try self.strings.pushStr(s)
+    return .Ok(start)
+  }
+
+  pub fn nullVal(self: &mut Self) -> Result<u32, AllocError> {
+    return self.pushNode(makeJNode(.Null))
+  }
+
+  pub fn boolVal(self: &mut Self, v: bool) -> Result<u32, AllocError> {
+    var n = makeJNode(.Bool)
+    n.bval = v
+    return self.pushNode(n)
+  }
+
+  pub fn intVal(self: &mut Self, v: i64) -> Result<u32, AllocError> {
+    var n = makeJNode(.Int)
+    n.ival = v
+    return self.pushNode(n)
+  }
+
+  pub fn floatVal(self: &mut Self, v: f64) -> Result<u32, AllocError> {
+    var n = makeJNode(.Float)
+    n.fval = v
+    return self.pushNode(n)
+  }
+
+  pub fn floatRaw(self: &mut Self, v: f64, spelling: str) -> Result<u32, AllocError> {
+    var n = makeJNode(.Float)
+    n.fval = v
+    if (spelling.len > 0) {
+      n.sStart = try self.internStr(spelling)
+      n.sLen = spelling.len
+    }
+    return self.pushNode(n)
+  }
+
+  pub fn strVal(self: &mut Self, s: str) -> Result<u32, AllocError> {
+    var n = makeJNode(.Str)
+    if (s.len > 0) {
+      n.sStart = try self.internStr(s)
+      n.sLen = s.len
+    }
+    return self.pushNode(n)
+  }
+
+  pub fn array(self: &mut Self) -> Result<u32, AllocError> {
+    return self.pushNode(makeJNode(.Array))
+  }
+
+  pub fn object(self: &mut Self) -> Result<u32, AllocError> {
+    return self.pushNode(makeJNode(.Object))
+  }
+
+  pub fn arrPush(self: &mut Self, arrId: u32, child: u32) -> Result<bool, AllocError> {
+    if (@cast<usize>(arrId) >= self.nodes.len() || @cast<usize>(child) >= self.nodes.len()) {
+      return .Ok(false)
+    }
+    if (self.nodes.at(@cast<usize>(arrId)).kind != .Array) {
+      return .Ok(false)
+    }
+    self.nodes.asMutSlice()[child].next = JNONE
+    var first = self.nodes.at(@cast<usize>(arrId)).first
+    if (first == JNONE) {
+      self.nodes.asMutSlice()[arrId].first = child
+    } else {
+      var last = self.nodes.at(@cast<usize>(arrId)).last
+      self.nodes.asMutSlice()[last].next = child
+    }
+    self.nodes.asMutSlice()[arrId].last = child
+    self.nodes.asMutSlice()[arrId].count += 1
+    return .Ok(true)
+  }
+
+  // Updates an existing key in place (preserving insertion order) or appends a new entry.
+  pub fn objSet(self: &mut Self, objId: u32, key: str, child: u32) -> Result<bool, AllocError> {
+    if (@cast<usize>(objId) >= self.nodes.len() || @cast<usize>(child) >= self.nodes.len()) {
+      return .Ok(false)
+    }
+    if (self.nodes.at(@cast<usize>(objId)).kind != .Object) {
+      return .Ok(false)
+    }
+    var cur = self.nodes.at(@cast<usize>(objId)).first
+    var prev = JNONE
+    while (cur != JNONE) {
+      var existingKey = self.nodeKey(cur)
+      if (eq(existingKey, key)) {
+        if (cur == child) {
+          return .Ok(true)
+        }
+        var kStart = self.nodes.at(@cast<usize>(cur)).kStart
+        var kLen = self.nodes.at(@cast<usize>(cur)).kLen
+        var nextId = self.nodes.at(@cast<usize>(cur)).next
+        self.nodes.asMutSlice()[child].kStart = kStart
+        self.nodes.asMutSlice()[child].kLen = kLen
+        self.nodes.asMutSlice()[child].next = nextId
+        if (prev == JNONE) {
+          self.nodes.asMutSlice()[objId].first = child
+        } else {
+          self.nodes.asMutSlice()[prev].next = child
+        }
+        return .Ok(true)
+      }
+      prev = cur
+      cur = self.nodes.at(@cast<usize>(cur)).next
+    }
+    var kStart = try self.internStr(key)
+    self.nodes.asMutSlice()[child].kStart = kStart
+    self.nodes.asMutSlice()[child].kLen = key.len
+    self.nodes.asMutSlice()[child].next = JNONE
+    if (prev == JNONE) {
+      self.nodes.asMutSlice()[objId].first = child
+    } else {
+      self.nodes.asMutSlice()[prev].next = child
+    }
+    self.nodes.asMutSlice()[objId].count += 1
+    return .Ok(true)
+  }
+
+  pub fn objSetNull(self: &mut Self, objId: u32, key: str) -> Result<bool, AllocError> {
+    var c = try self.nullVal()
+    return self.objSet(objId, key, c)
+  }
+
+  pub fn objSetBool(self: &mut Self, objId: u32, key: str, v: bool) -> Result<bool, AllocError> {
+    var c = try self.boolVal(v)
+    return self.objSet(objId, key, c)
+  }
+
+  pub fn objSetInt(self: &mut Self, objId: u32, key: str, v: i64) -> Result<bool, AllocError> {
+    var c = try self.intVal(v)
+    return self.objSet(objId, key, c)
+  }
+
+  pub fn objSetStr(self: &mut Self, objId: u32, key: str, s: str) -> Result<bool, AllocError> {
+    var c = try self.strVal(s)
+    return self.objSet(objId, key, c)
+  }
+
+  pub fn objRemove(self: &mut Self, objId: u32, key: str) -> bool {
+    if (@cast<usize>(objId) >= self.nodes.len() || self.nodes.at(@cast<usize>(objId)).kind != .Object) {
+      return false
+    }
+    var cur = self.nodes.at(@cast<usize>(objId)).first
+    var prev = JNONE
+    while (cur != JNONE) {
+      if (eq(self.nodeKey(cur), key)) {
+        var nextId = self.nodes.at(@cast<usize>(cur)).next
+        if (prev == JNONE) {
+          self.nodes.asMutSlice()[objId].first = nextId
+        } else {
+          self.nodes.asMutSlice()[prev].next = nextId
+        }
+        self.nodes.asMutSlice()[objId].count -= 1
+        return true
+      }
+      prev = cur
+      cur = self.nodes.at(@cast<usize>(cur)).next
+    }
+    return false
+  }
+
+  pub fn setNodeToNull(self: &mut Self, id: u32) {
+    if (@cast<usize>(id) >= self.nodes.len()) {
+      return
+    }
+    var n = &mut self.nodes.asMutSlice()[id]
+    n.kind = .Null
+    n.bval = false
+    n.ival = 0
+    n.fval = 0.0
+    n.sStart = 0
+    n.sLen = 0
+    n.first = JNONE
+    n.count = 0
+  }
+
+  pub fn setNodeStr(self: &mut Self, id: u32, s: str) -> Result<bool, AllocError> {
+    if (@cast<usize>(id) >= self.nodes.len()) {
+      return .Ok(false)
+    }
+    var sStart: usize = 0
+    if (s.len > 0) {
+      sStart = try self.internStr(s)
+    }
+    var n = &mut self.nodes.asMutSlice()[id]
+    n.kind = .Str
+    n.sStart = sStart
+    n.sLen = s.len
+    n.first = JNONE
+    n.count = 0
+    return .Ok(true)
+  }
+
+  pub fn copyNodeFrom(self: &mut Self, src: &JDoc, srcId: u32) -> Result<u32, AllocError> {
+    var sn = match src.node(srcId) {
+      .Some(p) => p,
+      .None => { return self.nullVal() },
+    }
+    if (sn.kind == .Null) { return self.nullVal() }
+    if (sn.kind == .Bool) { return self.boolVal(sn.bval) }
+    if (sn.kind == .Int) { return self.intVal(sn.ival) }
+    if (sn.kind == .Float) {
+      return self.floatRaw(sn.fval, sliceFrom(&src.strings, sn.sStart, sn.sLen))
+    }
+    if (sn.kind == .Str) {
+      return self.strVal(sliceFrom(&src.strings, sn.sStart, sn.sLen))
+    }
+    if (sn.kind == .Array) {
+      var dstArr = try self.array()
+      var cur = sn.first
+      while (cur != JNONE) {
+        var child = try self.copyNodeFrom(src, cur)
+        try self.arrPush(dstArr, child)
+        cur = src.nodes.at(@cast<usize>(cur)).next
+      }
+      return .Ok(dstArr)
+    }
+    var dstObj = try self.object()
+    var cur = sn.first
+    while (cur != JNONE) {
+      var key = src.nodeKey(cur)
+      var child = try self.copyNodeFrom(src, cur)
+      try self.objSet(dstObj, key, child)
+      cur = src.nodes.at(@cast<usize>(cur)).next
+    }
+    return .Ok(dstObj)
+  }
+
+  pub fn cloneSubtree(a: AllocRef, src: &JDoc, id: u32) -> Result<JDoc, AllocError> {
+    var dst = JDoc.new(a)
+    var r = try dst.copyNodeFrom(src, id)
+    dst.setRoot(r)
+    return .Ok(dst)
+  }
+
+  fn importStdNode(self: &mut Self, doc: &JsonDoc, id: JsonId) -> Result<u32, AllocError> {
+    var k = doc.kind(id)
+    if (k == JsonKind.Null) { return self.nullVal() }
+    if (k == JsonKind.Bool) {
+      return self.boolVal(match doc.asBool(id) { .Some(v) => v, .None => false })
+    }
+    if (k == JsonKind.Int) {
+      return self.intVal(match doc.asI64(id) { .Some(v) => v, .None => 0i64 })
+    }
+    if (k == JsonKind.Float) {
+      var fv = match doc.asF64(id) { .Some(v) => v, .None => 0.0 }
+      match doc.asNumber(id) {
+        .Some(num) => { return self.floatRaw(fv, num.source()) },
+        .None => { return self.floatRaw(fv, "") },
+      }
+    }
+    if (k == JsonKind.Str) {
+      var s = match doc.asStr(id) { .Some(v) => v, .None => "" }
+      return self.strVal(s)
+    }
+    if (k == JsonKind.Array) {
+      var arrId = try self.array()
+      var it = doc.entries(id)
+      while (true) {
+        match it.next() {
+          .Some(entry) => {
+            var child = try self.importStdNode(doc, entry.val)
+            try self.arrPush(arrId, child)
+          },
+          .None => { break },
+        }
+      }
+      return .Ok(arrId)
+    }
+    var objId = try self.object()
+    var it = doc.entries(id)
+    while (true) {
+      match it.next() {
+        .Some(entry) => {
+          var child = try self.importStdNode(doc, entry.val)
+          try self.objSet(objId, entry.key, child)
+        },
+        .None => { break },
+      }
+    }
+    return .Ok(objId)
+  }
+
+  pub fn fromStdJson(a: AllocRef, doc: &JsonDoc) -> Result<JDoc, Error> {
+    var out = JDoc.new(a)
+    var r = match out.importStdNode(doc, doc.root()) {
+      .Ok(id) => id,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    out.setRoot(r)
+    return .Ok(out)
+  }
+
+  pub fn parse(a: AllocRef, input: str) -> Result<JDoc, Error> {
+    var parsed = match JsonDoc.parse(a, input) {
+      .Ok(d) => d,
+      .Err(_) => { return .Err(Error.badRequest(a, "Invalid JSON payload.")) },
+    }
+    return JDoc.fromStdJson(a, &parsed)
+  }
+
+  pub fn node(self: &Self, id: u32) -> Option<&JNode> {
+    if (id == JNONE) {
+      return .None
+    }
+    return self.nodes.get(@cast<usize>(id))
+  }
+
+  pub fn nodeStr(self: &Self, id: u32) -> str {
+    return match self.node(id) {
+      .Some(n) => sliceFrom(&self.strings, n.sStart, n.sLen),
+      .None => "",
+    }
+  }
+
+  pub fn nodeKey(self: &Self, id: u32) -> str {
+    return match self.node(id) {
+      .Some(n) => sliceFrom(&self.strings, n.kStart, n.kLen),
+      .None => "",
+    }
+  }
+
+  pub fn kindOf(self: &Self, id: u32) -> JKind {
+    return match self.node(id) {
+      .Some(n) => n.kind,
+      .None => .Null,
+    }
+  }
+
+  pub fn isNull(self: &Self, id: u32) -> bool {
+    return match self.node(id) {
+      .Some(n) => n.kind == .Null,
+      .None => false,
+    }
+  }
+
+  pub fn asStr(self: &Self, id: u32) -> Option<str> {
+    return match self.node(id) {
+      .Some(n) => (n.kind == .Str) ? .Some(sliceFrom(&self.strings, n.sStart, n.sLen)) : .None,
+      .None => .None,
+    }
+  }
+
+  pub fn asI64(self: &Self, id: u32) -> Option<i64> {
+    return match self.node(id) {
+      .Some(n) => (n.kind == .Int) ? .Some(n.ival) : .None,
+      .None => .None,
+    }
+  }
+
+  pub fn asF64(self: &Self, id: u32) -> Option<f64> {
+    return match self.node(id) {
+      .Some(n) => {
+        if (n.kind == .Float) { return .Some(n.fval) }
+        if (n.kind == .Int) { return .Some(@cast<f64>(n.ival)) }
+        return .None
+      },
+      .None => .None,
+    }
+  }
+
+  pub fn asBool(self: &Self, id: u32) -> Option<bool> {
+    return match self.node(id) {
+      .Some(n) => (n.kind == .Bool) ? .Some(n.bval) : .None,
+      .None => .None,
+    }
+  }
+
+  pub fn get(self: &Self, objId: u32, key: str) -> u32 {
+    var obj = match self.node(objId) {
+      .Some(n) => n,
+      .None => { return JNONE },
+    }
+    if (obj.kind != .Object) {
+      return JNONE
+    }
+    var cur = obj.first
+    while (cur != JNONE) {
+      if (eq(self.nodeKey(cur), key)) {
+        return cur
+      }
+      cur = self.nodes.at(@cast<usize>(cur)).next
+    }
+    return JNONE
+  }
+
+  pub fn getStr(self: &Self, objId: u32, key: str) -> Option<str> {
+    return self.asStr(self.get(objId, key))
+  }
+
+  pub fn getI64(self: &Self, objId: u32, key: str) -> Option<i64> {
+    return self.asI64(self.get(objId, key))
+  }
+
+  pub fn getF64(self: &Self, objId: u32, key: str) -> Option<f64> {
+    return self.asF64(self.get(objId, key))
+  }
+
+  pub fn getBool(self: &Self, objId: u32, key: str) -> Option<bool> {
+    return self.asBool(self.get(objId, key))
+  }
+
+  pub fn arrLen(self: &Self, arrId: u32) -> usize {
+    return match self.node(arrId) {
+      .Some(n) => (n.kind == .Array) ? @cast<usize>(n.count) : 0usize,
+      .None => 0usize,
+    }
+  }
+
+  pub fn arrGet(self: &Self, arrId: u32, index: usize) -> u32 {
+    var arr = match self.node(arrId) {
+      .Some(n) => n,
+      .None => { return JNONE },
+    }
+    if (arr.kind != .Array || index >= @cast<usize>(arr.count)) {
+      return JNONE
+    }
+    var cur = arr.first
+    var i: usize = 0
+    while (cur != JNONE) {
+      if (i == index) {
+        return cur
+      }
+      cur = self.nodes.at(@cast<usize>(cur)).next
+      i += 1
+    }
+    return JNONE
+  }
+
+  pub fn objLen(self: &Self, objId: u32) -> usize {
+    return match self.node(objId) {
+      .Some(n) => (n.kind == .Object) ? @cast<usize>(n.count) : 0usize,
+      .None => 0usize,
+    }
+  }
+
+  pub fn objEntry(self: &Self, objId: u32, index: usize) -> Option<JEntry> {
+    var obj = match self.node(objId) {
+      .Some(n) => n,
+      .None => { return .None },
+    }
+    if (obj.kind != .Object || index >= @cast<usize>(obj.count)) {
+      return .None
+    }
+    var cur = obj.first
+    var i: usize = 0
+    while (cur != JNONE) {
+      if (i == index) {
+        return .Some(JEntry { .key = self.nodeKey(cur), .val = cur })
+      }
+      cur = self.nodes.at(@cast<usize>(cur)).next
+      i += 1
+    }
+    return .None
+  }
+
+  pub fn lookupDot(self: &Self, root: u32, path: str) -> u32 {
+    if (path.len == 0) {
+      return root
+    }
+    var cur = root
+    var pos: usize = 0
+    while (pos <= path.len) {
+      var dot = path.len
+      for (var i = pos; i < path.len; i++) {
+        if (path[i] == '.') {
+          dot = i
+          break
+        }
+      }
+      var seg = path[pos..dot]
+      var k = self.kindOf(cur)
+      if (k == .Object) {
+        cur = self.get(cur, seg)
+      } else if (k == .Array) {
+        match parseUsize(seg) {
+          .Some(idx) => { cur = self.arrGet(cur, idx) },
+          .None => { return JNONE },
+        }
+      } else {
+        return JNONE
+      }
+      if (cur == JNONE) {
+        return JNONE
+      }
+      if (dot == path.len) {
+        break
+      }
+      pos = dot + 1
+    }
+    return cur
+  }
+
+  fn writeNodeMode<'a>(self: &Self, id: u32, w: &mut JsonBufWriter<'a>, sortKeys: bool, inertiaEscape: bool, depth: u32) -> Result<bool, Error> {
+    if (depth > 128) {
+      return .Err(Error.internal(self.alloc, "JSON nesting too deep"))
+    }
+    if (id == JNONE || @cast<usize>(id) >= self.nodes.len()) {
+      match w.nullVal() {
+        .Ok(_) => { return .Ok(true) },
+        .Err(_) => { return .Err(Error.oom(self.alloc)) },
+      }
+    }
+    var n = self.nodes.at(@cast<usize>(id))
+    if (n.kind == .Null) {
+      match w.nullVal() {
+        .Ok(_) => { return .Ok(true) }, .Err(_) => { return .Err(Error.oom(self.alloc)) }
+      }
+    }
+    if (n.kind == .Bool) {
+      match w.boolVal(n.bval) {
+        .Ok(_) => { return .Ok(true) }, .Err(_) => { return .Err(Error.oom(self.alloc)) }
+      }
+    }
+    if (n.kind == .Int) {
+      match w.i64Val(n.ival) {
+        .Ok(_) => { return .Ok(true) }, .Err(_) => { return .Err(Error.oom(self.alloc)) }
+      }
+    }
+    if (n.kind == .Float) {
+      if (n.sLen > 0) {
+        match bufWriteStr(w, sliceFrom(&self.strings, n.sStart, n.sLen)) {
+          .Ok(_) => { return .Ok(true) },
+          .Err(_) => { return .Err(Error.oom(self.alloc)) },
+        }
+      }
+      match writeJsonFloat(w, n.fval) {
+        .Ok(_) => { return .Ok(true) },
+        .Err(_) => { return .Err(Error.oom(self.alloc)) },
+      }
+    }
+    if (n.kind == .Str) {
+      var s = sliceFrom(&self.strings, n.sStart, n.sLen)
+      if (inertiaEscape) {
+        return bufWriteInertiaEscapedStr(self.alloc, w, s)
+      }
+      match bufWriteEscapedStr(w, s) {
+        .Ok(_) => { return .Ok(true) },
+        .Err(_) => { return .Err(Error.oom(self.alloc)) },
+      }
+    }
+    if (n.kind == .Array) {
+      match w.beginArr() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+      var cur = n.first
+      var first = true
+      while (cur != JNONE) {
+        if (!first) {
+          match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+        }
+        first = false
+        try self.writeNodeMode(cur, w, sortKeys, inertiaEscape, depth + 1)
+        cur = self.nodes.at(@cast<usize>(cur)).next
+      }
+      match w.endArr() {
+        .Ok(_) => { return .Ok(true) }, .Err(_) => { return .Err(Error.oom(self.alloc)) }
+      }
+    }
+    // Object
+    match w.beginObj() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+    if (!sortKeys) {
+      var cur = n.first
+      var first = true
+      while (cur != JNONE) {
+        if (!first) {
+          match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+        }
+        first = false
+        var key = self.nodeKey(cur)
+        if (inertiaEscape) {
+          try bufWriteInertiaEscapedStr(self.alloc, w, key)
+        } else {
+          match bufWriteEscapedStr(w, key) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+        }
+        match bufWriteByte(w, ':') { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+        try self.writeNodeMode(cur, w, false, inertiaEscape, depth + 1)
+        cur = self.nodes.at(@cast<usize>(cur)).next
+      }
+      match w.endObj() {
+        .Ok(_) => { return .Ok(true) }, .Err(_) => { return .Err(Error.oom(self.alloc)) }
+      }
+    }
+    var ids = match Vec<u32>.withCapacity(self.alloc, @cast<usize>(n.count)) {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) },
+    }
+    var cur = n.first
+    while (cur != JNONE) {
+      match ids.push(cur) { .Ok(_) => {}, .Err(e) => { return .Err(Error.fromAlloc(self.alloc, e)) } }
+      cur = self.nodes.at(@cast<usize>(cur)).next
+    }
+    // Insertion sort object entry IDs lexicographically by key.
+    var sl = ids.asMutSlice()
+    for (var i: usize = 1; i < sl.len; i++) {
+      var picked = sl[i]
+      var pickedKey = self.nodeKey(picked)
+      var j = i
+      while (j > 0 && strLt(pickedKey, self.nodeKey(sl[j - 1]))) {
+        sl[j] = sl[j - 1]
+        j -= 1
+      }
+      sl[j] = picked
+    }
+    for (var i: usize = 0; i < sl.len; i++) {
+      if (i > 0) {
+        match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+      }
+      var cid = sl[i]
+      var key = self.nodeKey(cid)
+      if (inertiaEscape) {
+        try bufWriteInertiaEscapedStr(self.alloc, w, key)
+      } else {
+        match bufWriteEscapedStr(w, key) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+      }
+      match bufWriteByte(w, ':') { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(self.alloc)) } }
+      try self.writeNodeMode(cid, w, true, inertiaEscape, depth + 1)
+    }
+    match w.endObj() {
+      .Ok(_) => { return .Ok(true) }, .Err(_) => { return .Err(Error.oom(self.alloc)) }
+    }
+  }
+
+  pub fn writeTo<'a>(self: &Self, id: u32, w: &mut JsonBufWriter<'a>) -> Result<bool, Error> {
+    return self.writeNodeMode(id, w, false, false, 0)
+  }
+
+  pub fn writeToSorted<'a>(self: &Self, id: u32, w: &mut JsonBufWriter<'a>) -> Result<bool, Error> {
+    return self.writeNodeMode(id, w, true, false, 0)
+  }
+
+  pub fn writeToInertia<'a>(self: &Self, id: u32, w: &mut JsonBufWriter<'a>) -> Result<bool, Error> {
+    return self.writeNodeMode(id, w, false, true, 0)
+  }
+
+  pub fn stringifyInto(self: &Self, id: u32, out: &mut ByteBuf) -> Result<bool, Error> {
+    var w = JsonBufWriter.new(out)
+    return self.writeTo(id, &mut w)
+  }
+
+  pub fn stringify(self: &Self, a: AllocRef, id: u32) -> Result<ByteBuf, Error> {
+    var out = ByteBuf.new(a)
+    try self.stringifyInto(id, &mut out)
+    return .Ok(out)
+  }
+
+  pub fn stringifySorted(self: &Self, a: AllocRef, id: u32) -> Result<ByteBuf, Error> {
+    var out = ByteBuf.new(a)
+    var w = JsonBufWriter.new(&mut out)
+    try self.writeToSorted(id, &mut w)
+    return .Ok(out)
+  }
+
+  pub fn stringifyInertiaScript(self: &Self, a: AllocRef, id: u32) -> Result<ByteBuf, Error> {
+    var out = ByteBuf.new(a)
+    var w = JsonBufWriter.new(&mut out)
+    try self.writeToInertia(id, &mut w)
+    return .Ok(out)
+  }
+}

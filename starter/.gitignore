@@ -1,0 +1,4 @@
+.silk-cache/
+.silk-out/
+.env
+/database/*.sqlite*

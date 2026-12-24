@@ -1,0 +1,171 @@
+// Error types and HTTP status mapping for Laravel core.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum AppError : u8 {
+  NotFound,
+  MethodNotAllowed,
+  Unauthorized,
+  Forbidden,
+  TokenMismatch,
+  TooManyRequests,
+  PayloadTooLarge,
+  BadRequest,
+  Unprocessable,
+  Internal,
+  Crypto,
+  Db,
+  Template,
+  OutOfMemory,
+}
+
+pub fn defaultStatus(kind: AppError) -> u16 {
+  return match kind {
+    .NotFound => 404u16,
+    .MethodNotAllowed => 405u16,
+    .Unauthorized => 401u16,
+    .Forbidden => 403u16,
+    .TokenMismatch => 403u16,
+    .TooManyRequests => 429u16,
+    .PayloadTooLarge => 413u16,
+    .BadRequest => 400u16,
+    .Unprocessable => 422u16,
+    .Internal => 500u16,
+    .Crypto => 500u16,
+    .Db => 500u16,
+    .Template => 500u16,
+    .OutOfMemory => 500u16,
+  }
+}
+
+pub fn kindForStatus(status: u16) -> AppError {
+  if (status == 400) return .BadRequest
+  if (status == 401) return .Unauthorized
+  if (status == 403) return .Forbidden
+  if (status == 404) return .NotFound
+  if (status == 405) return .MethodNotAllowed
+  if (status == 413) return .PayloadTooLarge
+  if (status == 422) return .Unprocessable
+  if (status == 429) return .TooManyRequests
+  return .Internal
+}
+
+fn makeBufLossy(a: AllocRef, s: str) -> ByteBuf {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => b,
+    .Err(_) => ByteBuf.new(a),
+  }
+}
+
+pub owned struct Error {
+  pub kind: AppError,
+  pub status: u16,
+  pub message: ByteBuf,
+  pub retryAfter: u64,
+  pub allow: ByteBuf,
+  pub csrfError: bool,
+}
+
+impl Error {
+  pub fn fromKind(a: AllocRef, kind: AppError, msg: str) -> Error {
+    return Error {
+      .kind = kind,
+      .status = defaultStatus(kind),
+      .message = makeBufLossy(a, msg),
+      .retryAfter = 0,
+      .allow = ByteBuf.new(a),
+      .csrfError = kind == .TokenMismatch,
+    }
+  }
+
+  pub fn abort(a: AllocRef, status: u16, msg: str) -> Error {
+    return Error {
+      .kind = kindForStatus(status),
+      .status = status,
+      .message = makeBufLossy(a, msg),
+      .retryAfter = 0,
+      .allow = ByteBuf.new(a),
+      .csrfError = false,
+    }
+  }
+
+  pub fn internal(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .Internal, msg)
+  }
+
+  pub fn oom(a: AllocRef) -> Error {
+    return Error.fromKind(a, .OutOfMemory, "Out of memory.")
+  }
+
+  pub fn fromAlloc(a: AllocRef, err: AllocError) -> Error {
+    _ = err
+    return Error.oom(a)
+  }
+
+  pub fn crypt(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .Crypto, msg)
+  }
+
+  pub fn db(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .Db, msg)
+  }
+
+  pub fn template(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .Template, msg)
+  }
+
+  pub fn badRequest(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .BadRequest, msg)
+  }
+
+  pub fn unprocessable(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .Unprocessable, msg)
+  }
+
+  pub fn notFound(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .NotFound, msg)
+  }
+
+  pub fn unauthorized(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .Unauthorized, msg)
+  }
+
+  pub fn forbidden(a: AllocRef, msg: str) -> Error {
+    return Error.fromKind(a, .Forbidden, msg)
+  }
+
+  pub fn tokenMismatch(a: AllocRef, msg: str) -> Error {
+    var e = Error.fromKind(a, .TokenMismatch, msg)
+    e.status = 403
+    e.csrfError = true
+    return e
+  }
+
+  pub fn methodNotAllowed(a: AllocRef, allowCsv: str) -> Error {
+    var e = Error.fromKind(a, .MethodNotAllowed, "Method Not Allowed")
+    e.allow = makeBufLossy(a, allowCsv)
+    return e
+  }
+
+  pub fn tooManyRequests(a: AllocRef, retryAfterSecs: u64) -> Error {
+    var e = Error.fromKind(a, .TooManyRequests, "Too Many Attempts.")
+    e.retryAfter = retryAfterSecs
+    return e
+  }
+
+  pub fn msg(self: &Self) -> str {
+    return self.message.asStr()
+  }
+
+  pub fn clone(self: &Self, a: AllocRef) -> Error {
+    return Error {
+      .kind = self.kind,
+      .status = self.status,
+      .message = makeBufLossy(a, self.message.asStr()),
+      .retryAfter = self.retryAfter,
+      .allow = makeBufLossy(a, self.allow.asStr()),
+      .csrfError = self.csrfError,
+    }
+  }
+}

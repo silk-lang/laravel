@@ -1,0 +1,45 @@
+// routing public re-exports.
+pub import routing.pattern {
+  ParamSpan,
+  Placeholder,
+  ParsedSegment,
+  needsEncoding,
+  encodeTextInto,
+  encodeSegmentInto,
+  encodePathInto,
+  parsePlaceholder,
+  parseSegment,
+  joinUri,
+  normalizeLookupPath,
+  normalizePattern,
+  expandOptional,
+  extractParams,
+  fillTemplate,
+  fillUrl,
+}
+pub import routing.matchit {
+  NODE_STATIC,
+  NODE_ROOT,
+  NODE_PARAM,
+  NODE_CATCH_ALL,
+  RadixNode,
+  MatchResult,
+  RadixTree,
+}
+pub import routing.router {
+  HttpMethod,
+  METHOD_COUNT,
+  tryParseMethod,
+  parseMethod,
+  methodName,
+  isMoreSpecific,
+  RouteMeta,
+  RouteMatch,
+  DispatchLookup,
+  Router,
+}
+pub import routing.url {
+  signedPayload,
+  signPath,
+  verifySigned,
+}

@@ -1,0 +1,531 @@
+// Per-method compressed radix router, route metadata, groups, named URLs, and 405 Allow computation.
+// Acyclic DAG: imports laravel.core + stdlib only (no http).
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import core.error { Error }
+import core.str { StrPair, StrMap }
+import routing.matchit { RadixTree }
+import routing.pattern { joinUri, expandOptional, normalizeLookupPath, fillTemplate, fillUrl }
+
+pub enum HttpMethod : u8 {
+  Get = 0,
+  Post = 1,
+  Put = 2,
+  Patch = 3,
+  Delete = 4,
+  Head = 5,
+  Options = 6,
+  Any = 7,
+}
+
+pub const METHOD_COUNT: usize = 7
+
+pub fn tryParseMethod(s: str) -> Option<HttpMethod> {
+  if (text.eqIgnoreAsciiCase(s, "GET")) { return .Some(.Get) }
+  if (text.eqIgnoreAsciiCase(s, "POST")) { return .Some(.Post) }
+  if (text.eqIgnoreAsciiCase(s, "PUT")) { return .Some(.Put) }
+  if (text.eqIgnoreAsciiCase(s, "PATCH")) { return .Some(.Patch) }
+  if (text.eqIgnoreAsciiCase(s, "DELETE")) { return .Some(.Delete) }
+  if (text.eqIgnoreAsciiCase(s, "HEAD")) { return .Some(.Head) }
+  if (text.eqIgnoreAsciiCase(s, "OPTIONS")) { return .Some(.Options) }
+  if (text.eqIgnoreAsciiCase(s, "ANY") || text.eq(s, "*")) { return .Some(.Any) }
+  return .None
+}
+
+pub fn parseMethod(s: str) -> HttpMethod {
+  match tryParseMethod(s) {
+    .Some(m) => { return m },
+    .None => { return .Get },
+  }
+}
+
+pub fn methodName(m: HttpMethod) -> str<'static> {
+  match m {
+    .Get => { return "GET" },
+    .Post => { return "POST" },
+    .Put => { return "PUT" },
+    .Patch => { return "PATCH" },
+    .Delete => { return "DELETE" },
+    .Head => { return "HEAD" },
+    .Options => { return "OPTIONS" },
+    .Any => { return "ANY" },
+  }
+}
+
+fn methodIndex(m: HttpMethod) -> usize {
+  return @cast<usize>(@cast<u8>(m))
+}
+
+// Alphabetical HTTP method order for Allow header (matches upstream dispatch.rs:185-190).
+const ALLOW_ORDER: [7]usize = { 4, 0, 5, 6, 3, 1, 2 } // DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT
+fn allowMethodName(idx: usize) -> str<'static> {
+  if (idx == 0) { return "GET" }
+  if (idx == 1) { return "POST" }
+  if (idx == 2) { return "PUT" }
+  if (idx == 3) { return "PATCH" }
+  if (idx == 4) { return "DELETE" }
+  if (idx == 5) { return "HEAD" }
+  return "OPTIONS"
+}
+
+pub owned struct RouteMeta {
+  pub id: usize,
+  pub name: ByteBuf,
+  pub pattern: ByteBuf,
+  pub method: HttpMethod,
+  pub group: ByteBuf,
+  pub middlewareNames: Vec<ByteBuf>,
+}
+
+pub owned struct RouteMatch {
+  pub routeId: usize,
+  pub params: Vec<StrPair>,
+}
+
+pub enum DispatchLookup {
+  Matched(RouteMatch),
+  MethodNotAllowed(ByteBuf),
+  NotFound,
+}
+
+owned struct GroupFrame {
+  prefix: ByteBuf,
+  groupName: ByteBuf,
+  middlewareNames: Vec<ByteBuf>,
+}
+
+pub owned struct Router {
+  alloc: AllocRef,
+  trees: Vec<RadixTree<usize>>,
+  pub routes: Vec<RouteMeta>,
+  named: StrMap<usize>,
+  groups: Vec<GroupFrame>,
+}
+
+unsafe impl Send for RouteMeta {}
+unsafe impl Sync for RouteMeta {}
+unsafe impl Send for RouteMatch {}
+unsafe impl Sync for RouteMatch {}
+unsafe impl Send for GroupFrame {}
+unsafe impl Sync for GroupFrame {}
+unsafe impl Send for Router {}
+unsafe impl Sync for Router {}
+
+fn oom(a: AllocRef) -> Error {
+  return Error.fromKind(a, .OutOfMemory, "out of memory")
+}
+
+/// Compare two route patterns using matchit segment specificity (matches upstream dispatch.rs:49-56).
+/// Static segments beat wildcards; longer static prefixes beat shorter ones; `{param}` beats `{*catchall}`.
+pub fn isMoreSpecific(left: str, right: str) -> bool {
+  var li: usize = 0
+  var ri: usize = 0
+  while (true) {
+    const lDone = li > left.len
+    const rDone = ri > right.len
+    if (lDone && rDone) { return false }
+    if (lDone) { return false }
+    if (rDone) { return true }
+
+    var lEnd = li
+    while (lEnd < left.len && left[lEnd] != '/') { lEnd += 1 }
+    var rEnd = ri
+    while (rEnd < right.len && right[rEnd] != '/') { rEnd += 1 }
+
+    const lSeg = left[li..lEnd]
+    const rSeg = right[ri..rEnd]
+
+    var lRank: usize = ~0usize
+    var lNotCatch = true
+    match text.findByte(lSeg, '{', 0) {
+      .Some(pos) => {
+        lRank = pos
+        if (pos + 1 < lSeg.len && lSeg[pos + 1] == '*') {
+          lNotCatch = false
+        }
+      },
+      .None => {},
+    }
+
+    var rRank: usize = ~0usize
+    var rNotCatch = true
+    match text.findByte(rSeg, '{', 0) {
+      .Some(pos) => {
+        rRank = pos
+        if (pos + 1 < rSeg.len && rSeg[pos + 1] == '*') {
+          rNotCatch = false
+        }
+      },
+      .None => {},
+    }
+
+    if (lRank != rRank) {
+      return lRank > rRank
+    }
+    if (lNotCatch != rNotCatch) {
+      return lNotCatch && !rNotCatch
+    }
+
+    li = lEnd + 1
+    ri = rEnd + 1
+  }
+}
+
+impl Router {
+  pub fn new(a: AllocRef) -> Self {
+    var trees = Vec<RadixTree<usize>>.new(a)
+    for (var i: usize = 0; i < METHOD_COUNT; i++) {
+      _ = trees.push(RadixTree<usize>.new(a))
+    }
+    return Router {
+      .alloc = a,
+      .trees = trees,
+      .routes = Vec<RouteMeta>.new(a),
+      .named = StrMap<usize>.new(a),
+      .groups = Vec<GroupFrame>.new(a),
+    }
+  }
+
+  /// Push a route group frame (prefix, optional group name such as `"api"`/`"web"`, middleware names).
+  pub fn pushGroup(self: &mut Self, prefix: str, groupName: str, mwNames: &[str]) -> Result<bool, Error> {
+    const p = match ByteBuf.fromStr(self.alloc, prefix) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oom(self.alloc)) },
+    }
+    const g = match ByteBuf.fromStr(self.alloc, groupName) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oom(self.alloc)) },
+    }
+    var mws = Vec<ByteBuf>.new(self.alloc)
+    for (var i: usize = 0; i < mwNames.len; i++) {
+      const m = match ByteBuf.fromStr(self.alloc, mwNames[i]) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(oom(self.alloc)) },
+      }
+      match mws.push(m) { .Ok(_) => {}, .Err(_) => { return .Err(oom(self.alloc)) } }
+    }
+    match self.groups.push(GroupFrame { .prefix = p, .groupName = g, .middlewareNames = mws }) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(oom(self.alloc)) },
+    }
+    return .Ok(true)
+  }
+
+  pub fn popGroup(self: &mut Self) {
+    _ = self.groups.pop()
+  }
+
+  fn buildFullUri(self: &Self, uri: str) -> Result<ByteBuf, Error> {
+    var prefix = ByteBuf.new(self.alloc)
+    const gs = self.groups.asSlice()
+    for (var i: usize = 0; i < gs.len; i++) {
+      if (!gs[i].prefix.isEmpty()) {
+        prefix = try joinUri(self.alloc, prefix.asStr(), gs[i].prefix.asStr())
+      }
+    }
+    return joinUri(self.alloc, prefix.asStr(), uri)
+  }
+
+  fn currentGroupName(self: &Self) -> Result<ByteBuf, Error> {
+    const gs = self.groups.asSlice()
+    var i = gs.len
+    while (i > 0) {
+      i -= 1
+      if (!gs[i].groupName.isEmpty()) {
+        return match gs[i].groupName.clone(self.alloc) {
+          .Ok(b) => .Ok(b),
+          .Err(_) => .Err(oom(self.alloc)),
+        }
+      }
+    }
+    return .Ok(ByteBuf.new(self.alloc))
+  }
+
+  fn collectMiddlewareNames(self: &Self, extra: &[str]) -> Result<Vec<ByteBuf>, Error> {
+    var out = Vec<ByteBuf>.new(self.alloc)
+    const gs = self.groups.asSlice()
+    for (var i: usize = 0; i < gs.len; i++) {
+      const mws = gs[i].middlewareNames.asSlice()
+      for (var j: usize = 0; j < mws.len; j++) {
+        const copy = match mws[j].clone(self.alloc) {
+          .Ok(b) => b,
+          .Err(_) => { return .Err(oom(self.alloc)) },
+        }
+        match out.push(copy) { .Ok(_) => {}, .Err(_) => { return .Err(oom(self.alloc)) } }
+      }
+    }
+    for (var i: usize = 0; i < extra.len; i++) {
+      const copy = match ByteBuf.fromStr(self.alloc, extra[i]) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(oom(self.alloc)) },
+      }
+      match out.push(copy) { .Ok(_) => {}, .Err(_) => { return .Err(oom(self.alloc)) } }
+    }
+    return .Ok(out)
+  }
+
+  fn insertMethodPaths(self: &mut Self, method: HttpMethod, paths: &[ByteBuf], routeId: usize) -> Result<bool, Error> {
+    if (method == .Any) {
+      for (var m: usize = 0; m < METHOD_COUNT; m++) {
+        var tree = &mut self.trees.asMutSlice()[m]
+        for (var p: usize = 0; p < paths.len; p++) {
+          try tree.insert(paths[p].asStr(), routeId)
+        }
+      }
+      return .Ok(true)
+    }
+    const idx = methodIndex(method)
+    var tree = &mut self.trees.asMutSlice()[idx]
+    for (var p: usize = 0; p < paths.len; p++) {
+      try tree.insert(paths[p].asStr(), routeId)
+    }
+    return .Ok(true)
+  }
+
+  /// Register a route for one HTTP method (or `.Any`) and return its sequential `routeId`.
+  pub fn addRoute(self: &mut Self, method: HttpMethod, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    const fullUri = try self.buildFullUri(uri)
+    const expanded = try expandOptional(self.alloc, fullUri.asStr())
+    const routeId = self.routes.len()
+    try self.insertMethodPaths(method, expanded.asSlice(), routeId)
+
+    const nameBuf = match ByteBuf.fromStr(self.alloc, name) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oom(self.alloc)) },
+    }
+    const groupBuf = try self.currentGroupName()
+    const allMw = try self.collectMiddlewareNames(mwNames)
+
+    const meta = RouteMeta {
+      .id = routeId,
+      .name = nameBuf,
+      .pattern = fullUri,
+      .method = method,
+      .group = groupBuf,
+      .middlewareNames = allMw,
+    }
+    match self.routes.push(meta) { .Ok(_) => {}, .Err(_) => { return .Err(oom(self.alloc)) } }
+
+    if (name.len > 0) {
+      match self.named.insert(name, routeId) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oom(self.alloc)) },
+      }
+    }
+    return .Ok(routeId)
+  }
+
+  /// Register a single routeId under multiple explicit HTTP methods.
+  pub fn matchMethods(self: &mut Self, methods: &[HttpMethod], uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    const fullUri = try self.buildFullUri(uri)
+    const expanded = try expandOptional(self.alloc, fullUri.asStr())
+    const routeId = self.routes.len()
+    for (var i: usize = 0; i < methods.len; i++) {
+      try self.insertMethodPaths(methods[i], expanded.asSlice(), routeId)
+    }
+
+    const nameBuf = match ByteBuf.fromStr(self.alloc, name) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oom(self.alloc)) },
+    }
+    const groupBuf = try self.currentGroupName()
+    const allMw = try self.collectMiddlewareNames(mwNames)
+    const primaryMethod = (methods.len == 1) ? methods[0] : HttpMethod.Any
+
+    const meta = RouteMeta {
+      .id = routeId,
+      .name = nameBuf,
+      .pattern = fullUri,
+      .method = primaryMethod,
+      .group = groupBuf,
+      .middlewareNames = allMw,
+    }
+    match self.routes.push(meta) { .Ok(_) => {}, .Err(_) => { return .Err(oom(self.alloc)) } }
+
+    if (name.len > 0) {
+      match self.named.insert(name, routeId) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(oom(self.alloc)) },
+      }
+    }
+    return .Ok(routeId)
+  }
+
+  pub fn get(self: &mut Self, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    return self.addRoute(.Get, uri, name, mwNames)
+  }
+
+  pub fn post(self: &mut Self, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    return self.addRoute(.Post, uri, name, mwNames)
+  }
+
+  pub fn put(self: &mut Self, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    return self.addRoute(.Put, uri, name, mwNames)
+  }
+
+  pub fn patch(self: &mut Self, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    return self.addRoute(.Patch, uri, name, mwNames)
+  }
+
+  pub fn delete(self: &mut Self, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    return self.addRoute(.Delete, uri, name, mwNames)
+  }
+
+  pub fn head(self: &mut Self, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    return self.addRoute(.Head, uri, name, mwNames)
+  }
+
+  pub fn options(self: &mut Self, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    return self.addRoute(.Options, uri, name, mwNames)
+  }
+
+  pub fn any(self: &mut Self, uri: str, name: str, mwNames: &[str]) -> Result<usize, Error> {
+    return self.addRoute(.Any, uri, name, mwNames)
+  }
+
+  pub fn routeMeta(self: &Self, id: usize) -> Option<&RouteMeta> {
+    return self.routes.get(id)
+  }
+
+  pub fn routeCount(self: &Self) -> usize {
+    return self.routes.len()
+  }
+
+  /// Look up `(method, path)` in per-method radix trees.
+  /// Matches upstream HEAD->GET fallback (preferring more specific pattern, HEAD on tie)
+  /// and computes alphabetical `Allow` CSV on 405 MethodNotAllowed.
+  pub fn lookup(self: &Self, a: AllocRef, method: HttpMethod, path: str) -> DispatchLookup {
+    const cleanPath = normalizeLookupPath(path)
+
+    if (method != .Any) {
+      if (method == .Head) {
+        const headMatch = self.trees.at(methodIndex(.Head)).at(a, cleanPath)
+        const getMatch = self.trees.at(methodIndex(.Get)).at(a, cleanPath)
+        match headMatch {
+          .Some(hm) => {
+            match getMatch {
+              .Some(gm) => {
+                const hPat = self.routes.at(hm.value).pattern.asStr()
+                const gPat = self.routes.at(gm.value).pattern.asStr()
+                if (isMoreSpecific(gPat, hPat)) {
+                  return .Matched(RouteMatch { .routeId = gm.value, .params = gm.params })
+                }
+                return .Matched(RouteMatch { .routeId = hm.value, .params = hm.params })
+              },
+              .None => {
+                return .Matched(RouteMatch { .routeId = hm.value, .params = hm.params })
+              },
+            }
+          },
+          .None => {
+            match getMatch {
+              .Some(gm) => {
+                return .Matched(RouteMatch { .routeId = gm.value, .params = gm.params })
+              },
+              .None => {},
+            }
+          },
+        }
+      } else {
+        match self.trees.at(methodIndex(method)).at(a, cleanPath) {
+          .Some(m) => {
+            return .Matched(RouteMatch { .routeId = m.value, .params = m.params })
+          },
+          .None => {},
+        }
+      }
+    }
+
+    // Check all methods to detect 405 MethodNotAllowed and build sorted Allow header.
+    var allowed: [7]bool = { false, false, false, false, false, false, false }
+    var anyAllowed = false
+    for (var m: usize = 0; m < METHOD_COUNT; m++) {
+      match self.trees.at(m).at(a, cleanPath) {
+        .Some(_) => {
+          allowed[m] = true
+          anyAllowed = true
+          if (m == methodIndex(.Get)) {
+            allowed[methodIndex(.Head)] = true
+          }
+        },
+        .None => {},
+      }
+    }
+    if (!anyAllowed) {
+      return .NotFound
+    }
+
+    var allowBuf = ByteBuf.new(a)
+    var first = true
+    for (var k: usize = 0; k < METHOD_COUNT; k++) {
+      const mIdx = ALLOW_ORDER[k]
+      if (allowed[mIdx]) {
+        if (!first) {
+          _ = allowBuf.pushStr(", ")
+        }
+        first = false
+        _ = allowBuf.pushStr(allowMethodName(mIdx))
+      }
+    }
+    return .MethodNotAllowed(allowBuf)
+  }
+
+  /// Pick the highest-priority route matching `path` on another method (API group first, then earliest id)
+  /// so Kernel can render JSON 405 for API routes matching upstream dispatch.rs:122-133.
+  pub fn refusedRouteAt(self: &Self, a: AllocRef, path: str) -> Option<usize> {
+    const cleanPath = normalizeLookupPath(path)
+    var bestId: Option<usize> = .None
+    var bestIsApi = false
+
+    for (var m: usize = 0; m < METHOD_COUNT; m++) {
+      match self.trees.at(m).at(a, cleanPath) {
+        .Some(matched) => {
+          const rid = matched.value
+          const isApi = self.routes.at(rid).group.eqStr("api")
+          match bestId {
+            .None => {
+              bestId = .Some(rid)
+              bestIsApi = isApi
+            },
+            .Some(curId) => {
+              if ((isApi && !bestIsApi) || (isApi == bestIsApi && rid < curId)) {
+                bestId = .Some(rid)
+                bestIsApi = isApi
+              }
+            },
+          }
+        },
+        .None => {},
+      }
+    }
+    return bestId
+  }
+
+  /// Build the filled relative path (plus query string for extra named params) for a named route.
+  pub fn urlFor(self: &Self, a: AllocRef, name: str, params: &[StrPair]) -> Result<ByteBuf, Error> {
+    match self.named.get(name) {
+      .Some(idPtr) => {
+        const meta = self.routes.at(*idPtr)
+        return fillTemplate(a, meta.pattern.asStr(), params)
+      },
+      .None => {
+        return .Err(Error.internal(a, "named route not found"))
+      },
+    }
+  }
+
+  /// Build the absolute URL for a named route using `origin`.
+  pub fn fullUrlFor(self: &Self, a: AllocRef, origin: str, name: str, params: &[StrPair]) -> Result<ByteBuf, Error> {
+    match self.named.get(name) {
+      .Some(idPtr) => {
+        const meta = self.routes.at(*idPtr)
+        return fillUrl(a, origin, meta.pattern.asStr(), params)
+      },
+      .None => {
+        return .Err(Error.internal(a, "named route not found"))
+      },
+    }
+  }
+}

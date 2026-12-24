@@ -1,0 +1,521 @@
+// Blueprint DDL compiler for SQLite (CREATE TABLE, indexes, foreign keys, DROP TABLE).
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.text
+import core.error { Error, AppError }
+import database.sqlite { Connection }
+
+fn schemaOom(a: AllocRef) -> Error {
+  return Error.fromKind(a, AppError.OutOfMemory, "schema compiler out of memory")
+}
+
+fn pushStrOk(a: AllocRef, buf: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  return match buf.pushStr(s) {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(schemaOom(a)),
+  }
+}
+
+fn pushByteOk(a: AllocRef, buf: &mut ByteBuf, b: u8) -> Result<bool, Error> {
+  return match buf.push(b) {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(schemaOom(a)),
+  }
+}
+
+fn bufStr(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(schemaOom(a)),
+  }
+}
+
+// Double-quotes a SQLite identifier segment, doubling embedded double quotes.
+pub fn quoteIdentSegment(a: AllocRef, out: &mut ByteBuf, seg: str) -> Result<bool, Error> {
+  if (text.eq(seg, "*")) {
+    return pushByteOk(a, out, '*')
+  }
+  try pushByteOk(a, out, '"')
+  var i: usize = 0
+  while (i < seg.len) {
+    var ch = seg[i]
+    if (ch == '"') {
+      try pushByteOk(a, out, '"')
+      try pushByteOk(a, out, '"')
+    } else {
+      try pushByteOk(a, out, ch)
+    }
+    i = i + 1
+  }
+  return pushByteOk(a, out, '"')
+}
+
+// Quotes a possibly table-qualified identifier such as "articles.user_id" or "articles.*".
+pub fn quoteIdent(a: AllocRef, out: &mut ByteBuf, ident: str) -> Result<bool, Error> {
+  var start: usize = 0
+  while (start < ident.len) {
+    match text.findByte(ident, '.', start) {
+      .Some(dot) => {
+        try quoteIdentSegment(a, out, ident[start..dot])
+        try pushByteOk(a, out, '.')
+        start = dot + 1
+      },
+      .None => {
+        return quoteIdentSegment(a, out, ident[start..ident.len])
+      },
+    }
+  }
+  return .Ok(true)
+}
+
+fn quoteSqlLiteral(a: AllocRef, out: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  try pushByteOk(a, out, '\'')
+  var i: usize = 0
+  while (i < s.len) {
+    var ch = s[i]
+    if (ch == '\'') {
+      try pushByteOk(a, out, '\'')
+      try pushByteOk(a, out, '\'')
+    } else {
+      try pushByteOk(a, out, ch)
+    }
+    i = i + 1
+  }
+  return pushByteOk(a, out, '\'')
+}
+
+pub enum ColumnKind : u8 {
+  Id,
+  BigInt,
+  Integer,
+  Float,
+  Boolean,
+  String,
+  Text,
+  Timestamp,
+  Blob,
+}
+
+pub owned struct ColumnDef {
+  pub name: ByteBuf,
+  pub kind: ColumnKind,
+  pub nullable: bool,
+  pub primaryKey: bool,
+  pub autoIncrement: bool,
+  pub unique: bool,
+  pub hasDefault: bool,
+  pub defaultSql: ByteBuf,
+}
+
+pub owned struct IndexDef {
+  pub name: ByteBuf,
+  pub columns: Vec<ByteBuf>,
+  pub unique: bool,
+}
+
+pub owned struct ForeignKeyDef {
+  pub column: ByteBuf,
+  pub refTable: ByteBuf,
+  pub refColumn: ByteBuf,
+  pub onDelete: ByteBuf,
+  pub onUpdate: ByteBuf,
+}
+
+pub owned struct Blueprint {
+  _alloc: AllocRef,
+  pub table: ByteBuf,
+  pub ifNotExists: bool,
+  pub columns: Vec<ColumnDef>,
+  pub indexes: Vec<IndexDef>,
+  pub foreignKeys: Vec<ForeignKeyDef>,
+}
+
+fn pluralizeRefTable(a: AllocRef, colName: str) -> Result<ByteBuf, Error> {
+  var base = colName
+  if (text.endsWith(colName, "_id") && colName.len > 3) {
+    base = colName[0..(colName.len - 3)]
+  }
+  var b = try bufStr(a, base)
+  if (!text.endsWith(base, "s")) {
+    try pushByteOk(a, &mut b, 's')
+  }
+  return .Ok(b)
+}
+
+impl Blueprint {
+  pub fn new(a: AllocRef, table: str) -> Result<Blueprint, Error> {
+    var t = try bufStr(a, table)
+    return .Ok(Blueprint {
+      ._alloc = a,
+      .table = t,
+      .ifNotExists = false,
+      .columns = Vec<ColumnDef>.new(a),
+      .indexes = Vec<IndexDef>.new(a),
+      .foreignKeys = Vec<ForeignKeyDef>.new(a),
+    })
+  }
+
+  pub fn setIfNotExists(self: &mut Self, enabled: bool) {
+    self.ifNotExists = enabled
+  }
+
+  fn pushCol(
+    self: &mut Self,
+    name: str,
+    kind: ColumnKind,
+    nullable: bool,
+    primaryKey: bool,
+    autoIncrement: bool,
+  ) -> Result<bool, Error> {
+    var col: ColumnDef = {
+      .name = try bufStr(self._alloc, name),
+      .kind = kind,
+      .nullable = nullable,
+      .primaryKey = primaryKey,
+      .autoIncrement = autoIncrement,
+      .unique = false,
+      .hasDefault = false,
+      .defaultSql = ByteBuf.new(self._alloc),
+    }
+    return match self.columns.push(col) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(schemaOom(self._alloc)),
+    }
+  }
+
+  pub fn id(self: &mut Self) -> Result<bool, Error> {
+    return self.pushCol("id", ColumnKind.Id, false, true, true)
+  }
+
+  pub fn integer(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.Integer, false, false, false)
+  }
+
+  pub fn bigInt(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.BigInt, false, false, false)
+  }
+
+  pub fn foreignId(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.Integer, false, false, false)
+  }
+
+  pub fn real(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.Float, false, false, false)
+  }
+
+  pub fn boolean(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.Boolean, false, false, false)
+  }
+
+  pub fn string(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.String, false, false, false)
+  }
+
+  pub fn text(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.Text, false, false, false)
+  }
+
+  pub fn timestamp(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.Timestamp, false, false, false)
+  }
+
+  pub fn blob(self: &mut Self, name: str) -> Result<bool, Error> {
+    return self.pushCol(name, ColumnKind.Blob, false, false, false)
+  }
+
+  pub fn rememberToken(self: &mut Self) -> Result<bool, Error> {
+    try self.string("remember_token")
+    return self.nullable()
+  }
+
+  pub fn timestamps(self: &mut Self) -> Result<bool, Error> {
+    try self.timestamp("created_at")
+    return self.timestamp("updated_at")
+  }
+
+  // Modifiers acting on the most recently added column.
+  pub fn nullable(self: &mut Self) -> Result<bool, Error> {
+    if (self.columns.len() == 0) return .Err(Error.fromKind(self._alloc, AppError.Db, "no column to mark nullable"))
+    var idx = self.columns.len() - 1
+    match self.columns.getMut(idx) {
+      .Some(c) => { c.nullable = true },
+      .None => {},
+    }
+    return .Ok(true)
+  }
+
+  pub fn unique(self: &mut Self) -> Result<bool, Error> {
+    if (self.columns.len() == 0) return .Err(Error.fromKind(self._alloc, AppError.Db, "no column to mark unique"))
+    var idx = self.columns.len() - 1
+    match self.columns.getMut(idx) {
+      .Some(c) => { c.unique = true },
+      .None => {},
+    }
+    return .Ok(true)
+  }
+
+  pub fn primary(self: &mut Self) -> Result<bool, Error> {
+    if (self.columns.len() == 0) return .Err(Error.fromKind(self._alloc, AppError.Db, "no column to mark primary"))
+    var idx = self.columns.len() - 1
+    match self.columns.getMut(idx) {
+      .Some(c) => {
+        c.primaryKey = true
+        c.nullable = false
+      },
+      .None => {},
+    }
+    return .Ok(true)
+  }
+
+  pub fn defaultInt(self: &mut Self, n: i64) -> Result<bool, Error> {
+    if (self.columns.len() == 0) return .Err(Error.fromKind(self._alloc, AppError.Db, "no column for default"))
+    var lit = ByteBuf.new(self._alloc)
+    match lit.pushI64(n) { .Ok(_) => {}, .Err(_) => { return .Err(schemaOom(self._alloc)) } }
+    var idx = self.columns.len() - 1
+    match self.columns.getMut(idx) {
+      .Some(c) => {
+        c.hasDefault = true
+        c.defaultSql = lit
+      },
+      .None => {},
+    }
+    return .Ok(true)
+  }
+
+  pub fn defaultStr(self: &mut Self, s: str) -> Result<bool, Error> {
+    if (self.columns.len() == 0) return .Err(Error.fromKind(self._alloc, AppError.Db, "no column for default"))
+    var lit = ByteBuf.new(self._alloc)
+    try quoteSqlLiteral(self._alloc, &mut lit, s)
+    var idx = self.columns.len() - 1
+    match self.columns.getMut(idx) {
+      .Some(c) => {
+        c.hasDefault = true
+        c.defaultSql = lit
+      },
+      .None => {},
+    }
+    return .Ok(true)
+  }
+
+  pub fn defaultRaw(self: &mut Self, expr: str) -> Result<bool, Error> {
+    if (self.columns.len() == 0) return .Err(Error.fromKind(self._alloc, AppError.Db, "no column for default"))
+    var lit = try bufStr(self._alloc, expr)
+    var idx = self.columns.len() - 1
+    match self.columns.getMut(idx) {
+      .Some(c) => {
+        c.hasDefault = true
+        c.defaultSql = lit
+      },
+      .None => {},
+    }
+    return .Ok(true)
+  }
+
+  pub fn constrained(self: &mut Self, refTable: str, refColumn: str, onDelete: str) -> Result<bool, Error> {
+    if (self.columns.len() == 0) return .Err(Error.fromKind(self._alloc, AppError.Db, "no column to constrain"))
+    var colName = self.columns.at(self.columns.len() - 1).name.asStr()
+    return self.foreignKey(colName, refTable, refColumn, onDelete, "")
+  }
+
+  pub fn constrainedCascade(self: &mut Self) -> Result<bool, Error> {
+    if (self.columns.len() == 0) return .Err(Error.fromKind(self._alloc, AppError.Db, "no column to constrain"))
+    var colName = self.columns.at(self.columns.len() - 1).name.asStr()
+    var refTbl = try pluralizeRefTable(self._alloc, colName)
+    return self.foreignKey(colName, refTbl.asStr(), "id", "CASCADE", "")
+  }
+
+  pub fn foreignKey(
+    self: &mut Self,
+    column: str,
+    refTable: str,
+    refColumn: str,
+    onDelete: str,
+    onUpdate: str,
+  ) -> Result<bool, Error> {
+    var fk: ForeignKeyDef = {
+      .column = try bufStr(self._alloc, column),
+      .refTable = try bufStr(self._alloc, refTable),
+      .refColumn = try bufStr(self._alloc, refColumn),
+      .onDelete = try bufStr(self._alloc, onDelete),
+      .onUpdate = try bufStr(self._alloc, onUpdate),
+    }
+    return match self.foreignKeys.push(fk) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(schemaOom(self._alloc)),
+    }
+  }
+
+  pub fn namedIndex(self: &mut Self, name: str, cols: &[str], unique: bool) -> Result<bool, Error> {
+    var colBufs = Vec<ByteBuf>.new(self._alloc)
+    var i: usize = 0
+    while (i < cols.len) {
+      var cb = try bufStr(self._alloc, cols[i])
+      match colBufs.push(cb) { .Ok(_) => {}, .Err(_) => { return .Err(schemaOom(self._alloc)) } }
+      i = i + 1
+    }
+    var idxName = ByteBuf.new(self._alloc)
+    if (name.len > 0) {
+      try pushStrOk(self._alloc, &mut idxName, name)
+    } else {
+      try pushStrOk(self._alloc, &mut idxName, self.table.asStr())
+      var j: usize = 0
+      while (j < cols.len) {
+        try pushByteOk(self._alloc, &mut idxName, '_')
+        try pushStrOk(self._alloc, &mut idxName, cols[j])
+        j = j + 1
+      }
+      try pushStrOk(self._alloc, &mut idxName, unique ? "_unique" : "_index")
+    }
+    var def: IndexDef = {
+      .name = idxName,
+      .columns = colBufs,
+      .unique = unique,
+    }
+    return match self.indexes.push(def) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(schemaOom(self._alloc)),
+    }
+  }
+
+  pub fn index(self: &mut Self, cols: &[str]) -> Result<bool, Error> {
+    return self.namedIndex("", cols, false)
+  }
+
+  pub fn uniqueIndex(self: &mut Self, cols: &[str]) -> Result<bool, Error> {
+    return self.namedIndex("", cols, true)
+  }
+}
+
+fn sqliteTypeName(kind: ColumnKind) -> str<'static> {
+  return match kind {
+    .Id => "INTEGER",
+    .BigInt => "INTEGER",
+    .Integer => "INTEGER",
+    .Float => "REAL",
+    .Boolean => "INTEGER",
+    .String => "TEXT",
+    .Text => "TEXT",
+    .Timestamp => "TEXT",
+    .Blob => "BLOB",
+  }
+}
+
+pub fn compileCreateTable(a: AllocRef, bp: &Blueprint) -> Result<ByteBuf, Error> {
+  var sql = ByteBuf.new(a)
+  try pushStrOk(a, &mut sql, "CREATE TABLE ")
+  if (bp.ifNotExists) {
+    try pushStrOk(a, &mut sql, "IF NOT EXISTS ")
+  }
+  try quoteIdentSegment(a, &mut sql, bp.table.asStr())
+  try pushStrOk(a, &mut sql, " (")
+
+  var first = true
+  var i: usize = 0
+  while (i < bp.columns.len()) {
+    if (!first) {
+      try pushStrOk(a, &mut sql, ", ")
+    }
+    first = false
+    var col = bp.columns.at(i)
+    try quoteIdentSegment(a, &mut sql, col.name.asStr())
+    try pushByteOk(a, &mut sql, ' ')
+    try pushStrOk(a, &mut sql, sqliteTypeName(col.kind))
+    if (col.primaryKey) {
+      try pushStrOk(a, &mut sql, " PRIMARY KEY")
+      if (col.autoIncrement) {
+        try pushStrOk(a, &mut sql, " AUTOINCREMENT")
+      }
+    }
+    if (!col.nullable && !col.primaryKey) {
+      try pushStrOk(a, &mut sql, " NOT NULL")
+    }
+    if (col.unique) {
+      try pushStrOk(a, &mut sql, " UNIQUE")
+    }
+    if (col.hasDefault) {
+      try pushStrOk(a, &mut sql, " DEFAULT ")
+      try pushStrOk(a, &mut sql, col.defaultSql.asStr())
+    }
+    i = i + 1
+  }
+
+  var k: usize = 0
+  while (k < bp.foreignKeys.len()) {
+    if (!first) {
+      try pushStrOk(a, &mut sql, ", ")
+    }
+    first = false
+    var fk = bp.foreignKeys.at(k)
+    try pushStrOk(a, &mut sql, "FOREIGN KEY (")
+    try quoteIdentSegment(a, &mut sql, fk.column.asStr())
+    try pushStrOk(a, &mut sql, ") REFERENCES ")
+    try quoteIdentSegment(a, &mut sql, fk.refTable.asStr())
+    try pushStrOk(a, &mut sql, "(")
+    try quoteIdentSegment(a, &mut sql, fk.refColumn.asStr())
+    try pushByteOk(a, &mut sql, ')')
+    if (fk.onDelete.len() > 0) {
+      try pushStrOk(a, &mut sql, " ON DELETE ")
+      try pushStrOk(a, &mut sql, fk.onDelete.asStr())
+    }
+    if (fk.onUpdate.len() > 0) {
+      try pushStrOk(a, &mut sql, " ON UPDATE ")
+      try pushStrOk(a, &mut sql, fk.onUpdate.asStr())
+    }
+    k = k + 1
+  }
+
+  try pushByteOk(a, &mut sql, ')')
+  return .Ok(sql)
+}
+
+pub fn compileIndexes(a: AllocRef, bp: &Blueprint) -> Result<Vec<ByteBuf>, Error> {
+  var stmts = Vec<ByteBuf>.new(a)
+  var i: usize = 0
+  while (i < bp.indexes.len()) {
+    var idx = bp.indexes.at(i)
+    var sql = ByteBuf.new(a)
+    try pushStrOk(a, &mut sql, idx.unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ")
+    if (bp.ifNotExists) {
+      try pushStrOk(a, &mut sql, "IF NOT EXISTS ")
+    }
+    try quoteIdentSegment(a, &mut sql, idx.name.asStr())
+    try pushStrOk(a, &mut sql, " ON ")
+    try quoteIdentSegment(a, &mut sql, bp.table.asStr())
+    try pushStrOk(a, &mut sql, " (")
+    var j: usize = 0
+    while (j < idx.columns.len()) {
+      if (j > 0) {
+        try pushStrOk(a, &mut sql, ", ")
+      }
+      try quoteIdentSegment(a, &mut sql, idx.columns.at(j).asStr())
+      j = j + 1
+    }
+    try pushByteOk(a, &mut sql, ')')
+    match stmts.push(sql) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(schemaOom(a)) },
+    }
+    i = i + 1
+  }
+  return .Ok(stmts)
+}
+
+pub fn compileDropTable(a: AllocRef, table: str, ifExists: bool) -> Result<ByteBuf, Error> {
+  var sql = ByteBuf.new(a)
+  try pushStrOk(a, &mut sql, ifExists ? "DROP TABLE IF EXISTS " : "DROP TABLE ")
+  try quoteIdentSegment(a, &mut sql, table)
+  return .Ok(sql)
+}
+
+pub fn applyBlueprint(conn: &Connection, bp: &Blueprint) -> Result<bool, Error> {
+  var createSql = try compileCreateTable(conn.alloc(), bp)
+  try conn.exec(createSql.asStr())
+  var indexSqls = try compileIndexes(conn.alloc(), bp)
+  var i: usize = 0
+  while (i < indexSqls.len()) {
+    try conn.exec(indexSqls.at(i).asStr())
+    i = i + 1
+  }
+  return .Ok(true)
+}

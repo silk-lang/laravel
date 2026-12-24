@@ -1,0 +1,621 @@
+// Route URI pattern validation, normalization, optional expansion, and URL template filling.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import std.uri.percent
+import core.error { Error, AppError }
+import core.str { StrPair }
+
+pub struct ParamSpan {
+  pub name: str,
+  pub optional: bool,
+  pub wildcard: bool,
+}
+
+pub struct Placeholder {
+  pub name: str,
+  pub field: Option<str>,
+  pub wildcard: bool,
+  pub optional: bool,
+}
+
+pub owned struct ParsedSegment {
+  pub text: ByteBuf,
+  pub hasPlaceholder: bool,
+  pub placeholder: Placeholder,
+}
+
+const UPPER_HEX: str = "0123456789ABCDEF"
+
+fn allocErr(a: AllocRef) -> Error {
+  return Error.fromKind(a, .OutOfMemory, "out of memory")
+}
+
+fn badPattern(a: AllocRef, msg: str) -> Error {
+  return Error.internal(a, msg)
+}
+
+fn pushHexEscape(out: &mut ByteBuf, b: u8) -> Result<bool, AllocError> {
+  try out.reserve(3)
+  try out.push('%')
+  try out.push(UPPER_HEX[@cast<usize>(b >> 4)])
+  return out.push(UPPER_HEX[@cast<usize>(b & 0x0Fu8)])
+}
+
+/// Whether encodeTextInto percent-encodes a byte (matches upstream pattern.rs).
+pub fn needsEncoding(b: u8) -> bool {
+  return b <= ' ' || b >= 0x7Fu8 ||
+    b == '"' || b == '#' || b == '<' || b == '>' ||
+    b == '?' || b == '^' || b == '`' || b == '{' || b == '}'
+}
+
+/// Percent-encode a route's static text with uppercase hex digits.
+pub fn encodeTextInto(text: str, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i < text.len; i++) {
+    const b = text[i]
+    if (needsEncoding(b)) {
+      try pushHexEscape(out, b)
+    } else {
+      try out.push(b)
+    }
+  }
+  return .Ok(true)
+}
+
+/// Percent-encode a single route parameter segment (matches upstream url.rs).
+pub fn encodeSegmentInto(segment: str, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  if (text.eq(segment, ".")) {
+    return out.pushStr("%2E")
+  }
+  if (text.eq(segment, "..")) {
+    return out.pushStr("%2E%2E")
+  }
+  for (var i: usize = 0; i < segment.len; i++) {
+    const b = segment[i]
+    if (percent.unreserved(b)) {
+      try out.push(b)
+    } else {
+      try pushHexEscape(out, b)
+    }
+  }
+  return .Ok(true)
+}
+
+/// Percent-encode each segment of a wildcard parameter value, preserving '/'.
+pub fn encodePathInto(path: str, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  var start: usize = 0
+  var i: usize = 0
+  while (i <= path.len) {
+    if (i == path.len || path[i] == '/') {
+      try encodeSegmentInto(path[start..i], out)
+      if (i < path.len) {
+        try out.push('/')
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  return .Ok(true)
+}
+
+fn isIdentStart(b: u8) -> bool {
+  return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn isIdentCont(b: u8) -> bool {
+  return isIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+fn isIdent(s: str) -> bool {
+  if (s.len == 0 || !isIdentStart(s[0])) {
+    return false
+  }
+  for (var i: usize = 1; i < s.len; i++) {
+    if (!isIdentCont(s[i])) {
+      return false
+    }
+  }
+  return true
+}
+
+fn hasBadParamChar(s: str) -> bool {
+  for (var i: usize = 0; i < s.len; i++) {
+    const c = s[i]
+    if (c == '{' || c == '}' || c == '*' || c == '?') {
+      return true
+    }
+  }
+  return false
+}
+
+/// Parse the content inside `{...}` into a Placeholder (matches upstream pattern.rs).
+pub fn parsePlaceholder(raw: str) -> Placeholder {
+  var name = raw
+  var optional = false
+  if (name.len > 0 && name[name.len - 1] == '?') {
+    optional = true
+    name = name[0..name.len - 1]
+  }
+  var wildcard = false
+  if (name.len > 0 && name[0] == '*') {
+    wildcard = true
+    name = name[1..]
+  }
+  var field: Option<str> = .None
+  match text.findByte(name, ':', 0) {
+    .Some(pos) => {
+      field = .Some(name[pos + 1..])
+      name = name[0..pos]
+    },
+    .None => {},
+  }
+  return Placeholder {
+    .name = name,
+    .field = field,
+    .wildcard = wildcard,
+    .optional = optional,
+  }
+}
+
+fn checkFieldProblem(a: AllocRef, ph: &Placeholder) -> Result<bool, Error> {
+  match ph.field {
+    .None => { return .Ok(true) },
+    .Some(field) => {
+      if (ph.wildcard) {
+        return .Err(badPattern(a, "wildcard parameter cannot bind a model field"))
+      }
+      if (!isIdent(field)) {
+        return .Err(badPattern(a, "invalid model binding field name in route parameter"))
+      }
+      return .Ok(true)
+    },
+  }
+}
+
+fn validateSegment(a: AllocRef, segment: str) -> Result<bool, Error> {
+  var i: usize = 0
+  while (i < segment.len) {
+    const ch = segment[i]
+    if ((ch == '{' || ch == '}') && i + 1 < segment.len && segment[i + 1] == ch) {
+      i += 2
+      continue
+    }
+    if (ch == '}') {
+      return .Err(badPattern(a, "route segment has an unmatched brace"))
+    }
+    if (ch == '{') {
+      match text.findByte(segment, '}', i + 1) {
+        .None => {
+          return .Err(badPattern(a, "route segment has an unmatched brace"))
+        },
+        .Some(endPos) => {
+          if (endPos + 1 < segment.len) {
+            return .Err(badPattern(a, "route segment has text after a parameter"))
+          }
+          return .Ok(true)
+        },
+      }
+    }
+    i += 1
+  }
+  return .Ok(true)
+}
+
+/// Parse one `/`-free segment into static text (with `{{`/`}}` unescaped) and optional placeholder.
+pub fn parseSegment(a: AllocRef, segment: str) -> Result<ParsedSegment, Error> {
+  var out = match ByteBuf.withCapacity(a, segment.len) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(allocErr(a)) },
+  }
+  var emptyPh = Placeholder { .name = "", .field = .None, .wildcard = false, .optional = false }
+  var i: usize = 0
+  while (i < segment.len) {
+    const ch = segment[i]
+    if ((ch == '{' || ch == '}') && i + 1 < segment.len && segment[i + 1] == ch) {
+      match out.push(ch) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+      i += 2
+      continue
+    }
+    if (ch == '{') {
+      if (segment.len > i + 1 && segment[segment.len - 1] == '}') {
+        const ph = parsePlaceholder(segment[i + 1..segment.len - 1])
+        return .Ok(ParsedSegment {
+          .text = out,
+          .hasPlaceholder = true,
+          .placeholder = ph,
+        })
+      }
+      return .Ok(ParsedSegment {
+        .text = out,
+        .hasPlaceholder = false,
+        .placeholder = emptyPh,
+      })
+    }
+    match out.push(ch) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+    i += 1
+  }
+  return .Ok(ParsedSegment {
+    .text = out,
+    .hasPlaceholder = false,
+    .placeholder = emptyPh,
+  })
+}
+
+fn appendEncodedPlaceholder(out: &mut ByteBuf, ph: &Placeholder) -> Result<bool, AllocError> {
+  try out.push('{')
+  if (ph.wildcard) {
+    try out.push('*')
+  }
+  try out.pushStr(ph.name)
+  if (ph.optional) {
+    try out.push('?')
+  }
+  return out.push('}')
+}
+
+fn encodeUri(a: AllocRef, uri: str) -> Result<ByteBuf, Error> {
+  var out = match ByteBuf.withCapacity(a, uri.len) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(allocErr(a)) },
+  }
+  var start: usize = 0
+  var i: usize = 0
+  while (i <= uri.len) {
+    if (i == uri.len || uri[i] == '/') {
+      const seg = try parseSegment(a, uri[start..i])
+      match encodeTextInto(seg.text.asStr(), &mut out) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(allocErr(a)) },
+      }
+      if (seg.hasPlaceholder) {
+        match appendEncodedPlaceholder(&mut out, &seg.placeholder) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(allocErr(a)) },
+        }
+      }
+      if (i < uri.len) {
+        match out.push('/') {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(allocErr(a)) },
+        }
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  return .Ok(out)
+}
+
+fn validateAllSegments(a: AllocRef, uri: str) -> Result<bool, Error> {
+  var start: usize = 0
+  var i: usize = 0
+  while (i <= uri.len) {
+    if (i == uri.len || uri[i] == '/') {
+      const seg = uri[start..i]
+      if (seg.len > 0 && (seg[0] == ':' || seg[0] == '*')) {
+        return .Err(badPattern(a, "parameters must be written in braces such as {id} or {*path}"))
+      }
+      try validateSegment(a, seg)
+      const parsed = try parseSegment(a, seg)
+      if (parsed.hasPlaceholder) {
+        try checkFieldProblem(a, &parsed.placeholder)
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  return .Ok(true)
+}
+
+/// Join a route group prefix and URI without trailing slashes (matches upstream router.rs).
+pub fn joinUri(a: AllocRef, prefix: str, uri: str) -> Result<ByteBuf, Error> {
+  var p = prefix
+  while (p.len > 0 && p[p.len - 1] == '/') {
+    p = p[0..p.len - 1]
+  }
+  var u = uri
+  while (u.len > 0 && u[0] == '/') {
+    u = u[1..]
+  }
+  var tmp = match ByteBuf.withCapacity(a, p.len + u.len + 2) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(allocErr(a)) },
+  }
+  match tmp.pushStr(p) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+  match tmp.push('/') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+  match tmp.pushStr(u) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+
+  var s = tmp.asStr()
+  while (s.len > 0 && s[s.len - 1] == '/') {
+    s = s[0..s.len - 1]
+  }
+  if (s.len == 0) {
+    return match ByteBuf.fromStr(a, "/") {
+      .Ok(b) => .Ok(b),
+      .Err(_) => .Err(allocErr(a)),
+    }
+  }
+  while (s.len > 0 && s[0] == '/') {
+    s = s[1..]
+  }
+  var out = match ByteBuf.withCapacity(a, s.len + 1) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(allocErr(a)) },
+  }
+  match out.push('/') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+  match out.pushStr(s) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+  return .Ok(out)
+}
+
+/// Normalize a request lookup path: empty -> "/", strip trailing '/' while len > 1.
+pub fn normalizeLookupPath(path: str) -> str {
+  if (path.len == 0) {
+    return "/"
+  }
+  var end = path.len
+  while (end > 1 && path[end - 1] == '/') {
+    end -= 1
+  }
+  return path[0..end]
+}
+
+/// Validate and normalize a route URI pattern (leading '/', no trailing '/', encoded static text).
+pub fn normalizePattern(a: AllocRef, uri: str) -> Result<ByteBuf, Error> {
+  const joined = try joinUri(a, "", uri)
+  try validateAllSegments(a, joined.asStr())
+  return encodeUri(a, joined.asStr())
+}
+
+/// Expand trailing optional `{name?}` segments from longest to shortest (matches upstream pattern.rs).
+pub fn expandOptional(a: AllocRef, uri: str) -> Result<Vec<ByteBuf>, Error> {
+  const joined = try joinUri(a, "", uri)
+  const clean = joined.asStr()
+  try validateAllSegments(a, clean)
+
+  var result = Vec<ByteBuf>.new(a)
+  match text.findByte(clean, '?', 0) {
+    .None => {
+      const encoded = try encodeUri(a, clean)
+      match result.push(encoded) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+      return .Ok(result)
+    },
+    .Some(_) => {},
+  }
+
+  var segments = Vec<ByteBuf>.new(a)
+  var hasOptional = false
+  var firstOptional: usize = 0
+
+  var trimmed = clean
+  while (trimmed.len > 0 && trimmed[0] == '/') {
+    trimmed = trimmed[1..]
+  }
+
+  var start: usize = 0
+  var i: usize = 0
+  while (i <= trimmed.len) {
+    if (i == trimmed.len || trimmed[i] == '/') {
+      const seg = trimmed[start..i]
+      match text.findByte(seg, '?', 0) {
+        .Some(_) => {
+          const parsed = try parseSegment(a, seg)
+          if (!parsed.text.isEmpty() || !parsed.hasPlaceholder ||
+            !parsed.placeholder.optional || parsed.placeholder.wildcard ||
+            parsed.placeholder.name.len == 0 || hasBadParamChar(parsed.placeholder.name)) {
+            return .Err(badPattern(a, "optional parameters must occupy a whole trailing segment: {name?}"))
+          }
+          if (!hasOptional) {
+            hasOptional = true
+            firstOptional = segments.len()
+          }
+          var normSeg = match ByteBuf.withCapacity(a, parsed.placeholder.name.len + 2) {
+            .Ok(b) => b,
+            .Err(_) => { return .Err(allocErr(a)) },
+          }
+          match normSeg.push('{') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+          match normSeg.pushStr(parsed.placeholder.name) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+          match normSeg.push('}') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+          match segments.push(normSeg) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+        },
+        .None => {
+          if (hasOptional) {
+            return .Err(badPattern(a, "only trailing parameters may be optional"))
+          }
+          const copy = match ByteBuf.fromStr(a, seg) {
+            .Ok(b) => b,
+            .Err(_) => { return .Err(allocErr(a)) },
+          }
+          match segments.push(copy) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+        },
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+
+  const total = segments.len()
+  const minimum = hasOptional ? firstOptional : total
+  var length = total
+  while (true) {
+    var built = ByteBuf.new(a)
+    match built.push('/') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+    for (var k: usize = 0; k < length; k++) {
+      if (k > 0) {
+        match built.push('/') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+      }
+      match built.pushStr(segments.at(k).asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+    }
+    const encoded = try encodeUri(a, built.asStr())
+    match result.push(encoded) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+    if (length == minimum) {
+      break
+    }
+    length -= 1
+  }
+  return .Ok(result)
+}
+
+/// Extract parameter spans from a route URI pattern in segment order.
+pub fn extractParams(a: AllocRef, uri: str) -> Result<Vec<ParamSpan>, Error> {
+  var out = Vec<ParamSpan>.new(a)
+  var start: usize = 0
+  var i: usize = 0
+  while (i <= uri.len) {
+    if (i == uri.len || uri[i] == '/') {
+      const seg = uri[start..i]
+      // Borrow directly from `uri` slice so ParamSpan.name stays valid for caller's borrow.
+      var j: usize = 0
+      while (j < seg.len) {
+        const ch = seg[j]
+        if ((ch == '{' || ch == '}') && j + 1 < seg.len && seg[j + 1] == ch) {
+          j += 2
+          continue
+        }
+        if (ch == '{' && seg.len > j + 1 && seg[seg.len - 1] == '}') {
+          const ph = parsePlaceholder(seg[j + 1..seg.len - 1])
+          const span = ParamSpan { .name = ph.name, .optional = ph.optional, .wildcard = ph.wildcard }
+          match out.push(span) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+          break
+        }
+        j += 1
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  return .Ok(out)
+}
+
+fn findParamIndex(params: &[StrPair], used: &[bool], name: str) -> Option<usize> {
+  for (var i: usize = 0; i < params.len; i++) {
+    if (!used[i] && params[i].key.eqStr(name)) {
+      return .Some(i)
+    }
+  }
+  for (var i: usize = 0; i < params.len; i++) {
+    if (!used[i] && params[i].key.isEmpty()) {
+      return .Some(i)
+    }
+  }
+  return .None
+}
+
+/// Fill a URI pattern with named (or empty-key positional) parameters; unused named params become query string.
+pub fn fillTemplate(a: AllocRef, pattern: str, params: &[StrPair]) -> Result<ByteBuf, Error> {
+  var used = match Vec<bool>.zeroed(a, params.len) {
+    .Ok(v) => v,
+    .Err(_) => { return .Err(allocErr(a)) },
+  }
+  var path = ByteBuf.new(a)
+  var hasOmitted = false
+
+  var start: usize = 0
+  var i: usize = 0
+  while (i <= pattern.len) {
+    if (i == pattern.len || pattern[i] == '/') {
+      const seg = pattern[start..i]
+      if (seg.len > 0) {
+        const parsed = try parseSegment(a, seg)
+        if (!parsed.hasPlaceholder) {
+          match path.push('/') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+          match encodeTextInto(parsed.text.asStr(), &mut path) {
+            .Ok(_) => {},
+            .Err(_) => { return .Err(allocErr(a)) },
+          }
+        } else {
+          const ph = parsed.placeholder
+          var foundVal: Option<str> = .None
+          match findParamIndex(params, used.asSlice(), ph.name) {
+            .Some(idx) => {
+              used.asMutSlice()[idx] = true
+              const v = params[idx].val.asStr()
+              if (v.len > 0) {
+                foundVal = .Some(v)
+              }
+            },
+            .None => {},
+          }
+          match foundVal {
+            .None => {
+              if (ph.optional) {
+                hasOmitted = true
+              } else {
+                return .Err(badPattern(a, "missing required route parameter"))
+              }
+            },
+            .Some(val) => {
+              if (hasOmitted) {
+                return .Err(badPattern(a, "optional route parameter cannot be filled after an omitted parameter"))
+              }
+              match path.push('/') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+              match encodeTextInto(parsed.text.asStr(), &mut path) {
+                .Ok(_) => {},
+                .Err(_) => { return .Err(allocErr(a)) },
+              }
+              const encRes = ph.wildcard ? encodePathInto(val, &mut path) : encodeSegmentInto(val, &mut path)
+              match encRes { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+            },
+          }
+        }
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+
+  if (path.isEmpty()) {
+    match path.push('/') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+  }
+
+  // Reject unused positional parameters (empty key).
+  for (var k: usize = 0; k < params.len; k++) {
+    if (!used.asSlice()[k] && params[k].key.isEmpty()) {
+      return .Err(badPattern(a, "unused positional route parameter"))
+    }
+  }
+
+  // Append unused named parameters as form-urlencoded query string.
+  var firstQuery = true
+  for (var k: usize = 0; k < params.len; k++) {
+    if (!used.asSlice()[k]) {
+      match path.push(firstQuery ? '?' : '&') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+      firstQuery = false
+      const ek = match percent.encodeForm(a, params[k].key.asStr()) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(allocErr(a)) },
+      }
+      const ev = match percent.encodeForm(a, params[k].val.asStr()) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(allocErr(a)) },
+      }
+      match path.pushStr(ek.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+      match path.push('=') { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+      match path.pushStr(ev.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+    }
+  }
+  return .Ok(path)
+}
+
+/// Join origin and filled path template matching upstream Destination::url().
+pub fn fillUrl(a: AllocRef, origin: str, pattern: str, params: &[StrPair]) -> Result<ByteBuf, Error> {
+  var orig = origin
+  while (orig.len > 0 && orig[orig.len - 1] == '/') {
+    orig = orig[0..orig.len - 1]
+  }
+  const filled = try fillTemplate(a, pattern, params)
+  var p = filled.asStr()
+  if (p.len == 1 && p[0] == '/') {
+    p = ""
+  } else if (p.len >= 2 && p[0] == '/' && p[1] == '?') {
+    p = p[1..]
+  }
+  var out = match ByteBuf.withCapacity(a, orig.len + p.len) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(allocErr(a)) },
+  }
+  match out.pushStr(orig) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+  match out.pushStr(p) { .Ok(_) => {}, .Err(_) => { return .Err(allocErr(a)) } }
+  return .Ok(out)
+}

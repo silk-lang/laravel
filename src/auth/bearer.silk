@@ -1,0 +1,300 @@
+// Personal access tokens: the `auth` middleware and the tokens it accepts.
+// Only the SHA-256 hash of a token is stored, in `personal_access_tokens`.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef, SyncAllocRef, createInit, destroy }
+import std.random
+import std.sync.arc { Arc }
+import std.text
+import core.context { Context }
+import core.crypt { sha256Hex }
+import core.error { Error }
+import core.time { timestamp }
+import database.builder { QueryBuilder }
+import database.schema { Blueprint, applyBlueprint }
+import database.sqlite { Connection, Database }
+import http.pipeline { MiddlewareEntry, Next }
+import http.request { Request }
+import http.response { Response }
+
+pub const AUTH_USER_EXT_KEY: str = "laravel.auth_user"
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+pub owned struct AuthUser {
+  pub id: i64,
+  pub name: ByteBuf,
+  pub email: ByteBuf,
+  pub tokenName: ByteBuf,
+  pub abilities: ByteBuf,
+}
+
+unsafe impl Send for AuthUser {}
+unsafe impl Sync for AuthUser {}
+
+impl AuthUser {
+  pub fn clone(self: &Self, a: AllocRef) -> Result<AuthUser, Error> {
+    var name = match self.name.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    var email = match self.email.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    var tokenName = match self.tokenName.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    var abilities = match self.abilities.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    return .Ok(AuthUser {
+      .id = self.id,
+      .name = name,
+      .email = email,
+      .tokenName = tokenName,
+      .abilities = abilities,
+    })
+  }
+}
+
+/// Extracts the raw bearer credential from an `Authorization` header value.
+pub fn extractBearerToken(authHeader: str) -> Option<str> {
+  var sp = match text.findByte(authHeader, ' ', 0) {
+    .Some(idx) => idx,
+    .None => { return .None },
+  }
+  var scheme = authHeader[..sp]
+  if (!text.eqIgnoreAsciiCase(scheme, "bearer")) {
+    return .None
+  }
+  var token = text.trimAscii(authHeader[sp + 1..])
+  if (token.len == 0) {
+    return .None
+  }
+  return .Some(token)
+}
+
+/// Looks up a raw bearer token (after stripping `Bearer `) by lowercase SHA-256 hex digest.
+pub fn verifyRawBearerToken(a: AllocRef, conn: &mut Connection, rawToken: str) -> Result<Option<AuthUser>, Error> {
+  var trimmed = text.trimAscii(rawToken)
+  if (trimmed.len == 0) {
+    return .Ok(.None)
+  }
+  var hashHex: [64]u8 = {}
+  sha256Hex(trimmed, &mut hashHex)
+
+  var qb = try QueryBuilder.table(a, "personal_access_tokens")
+  _ = try qb.innerJoin("users", "personal_access_tokens.user_id", "users.id")
+  _ = try qb.selectAs("users.id", "id")
+  _ = try qb.selectAs("users.name", "name")
+  _ = try qb.selectAs("users.email", "email")
+  _ = try qb.selectAs("personal_access_tokens.name", "token_name")
+  _ = try qb.selectAs("personal_access_tokens.abilities", "abilities")
+  _ = try qb.whereEqStr("personal_access_tokens.token", hashHex[..])
+
+  var rowOpt = try qb.first(a, conn)
+  return match rowOpt {
+    .Some(row) => {
+      var id = match row.getI64("id") {
+        .Some(v) => v,
+        .None => { return .Ok(.None) },
+      }
+      var name = match row.getStr("name") {
+        .Some(v) => v,
+        .None => "",
+      }
+      var email = match row.getStr("email") {
+        .Some(v) => v,
+        .None => "",
+      }
+      var tokenName = match row.getStr("token_name") {
+        .Some(v) => v,
+        .None => "",
+      }
+      var abilities = match row.getStr("abilities") {
+        .Some(v) => v,
+        .None => "[]",
+      }
+      return .Ok(.Some(AuthUser {
+        .id = id,
+        .name = try copyBuf(a, name),
+        .email = try copyBuf(a, email),
+        .tokenName = try copyBuf(a, tokenName),
+        .abilities = try copyBuf(a, abilities),
+      }))
+    },
+    .None => .Ok(.None),
+  }
+}
+
+/// Parses `Authorization: Bearer <token>`, computes SHA-256 hex, and queries `personal_access_tokens JOIN users`.
+pub fn verifyBearerToken(a: AllocRef, conn: &mut Connection, authHeader: str) -> Result<Option<AuthUser>, Error> {
+  var rawToken = match extractBearerToken(authHeader) {
+    .Some(t) => t,
+    .None => { return .Ok(.None) },
+  }
+  return verifyRawBearerToken(a, conn, rawToken)
+}
+
+/// Database-pool wrapper for `verifyRawBearerToken` (releases DB lock on return).
+pub fn verifyBearerTokenRawWithDb(a: AllocRef, db: &Database, rawToken: str) -> Result<Option<AuthUser>, Error> {
+  var connArc = try db.connection()
+  var guard = connArc.get().lock()
+  return verifyRawBearerToken(a, guard.getMut(), rawToken)
+}
+
+/// Database-pool wrapper for `verifyBearerToken`.
+pub fn verifyBearerTokenWithDb(a: AllocRef, db: &Database, authHeader: str) -> Result<Option<AuthUser>, Error> {
+  var rawToken = match extractBearerToken(authHeader) {
+    .Some(t) => t,
+    .None => { return .Ok(.None) },
+  }
+  return verifyBearerTokenRawWithDb(a, db, rawToken)
+}
+
+pub fn dropAuthUser(ptr: *void, a: AllocRef) {
+  if (ptr != nullptr) {
+    var alloc = a
+    unsafe {
+      destroy<AuthUser>(&mut alloc, @cast<*AuthUser>(ptr))
+    }
+  }
+}
+
+pub fn getRequestAuthUser(req: &Request) -> Option<&AuthUser> {
+  return match req.extensionRaw(AUTH_USER_EXT_KEY) {
+    .Some(ptr) => {
+      if (ptr == nullptr) {
+        return .None
+      }
+      var u = unsafe { &*(@cast<*const AuthUser>(ptr)) }
+      return .Some(u)
+    },
+    .None => .None,
+  }
+}
+
+pub owned struct AuthBearerState {
+  pub db: Arc<Database>,
+}
+
+unsafe impl Send for AuthBearerState {}
+unsafe impl Sync for AuthBearerState {}
+
+fn authBearerCall(
+  ctxPtr: *const void,
+  req: &mut Request,
+  next: &mut Next,
+  ctx: &Context,
+) -> Result<Response, Error> {
+  _ = ctx
+  var a = req.alloc
+  var state = unsafe { &*(@cast<*const AuthBearerState>(ctxPtr)) }
+  var rawToken = match req.bearerToken() {
+    .Some(t) => t,
+    .None => { return .Err(Error.unauthorized(a, "Unauthenticated.")) },
+  }
+
+  var userOpt = try verifyBearerTokenRawWithDb(a, state.db.get(), rawToken)
+  var user = match userOpt {
+    .Some(u) => u,
+    .None => { return .Err(Error.unauthorized(a, "Unauthenticated.")) },
+  }
+
+  // Mirror fields onto Request for ergonomic handler access.
+  req.authUserId = .Some(user.id)
+  req.authUserName = try copyBuf(a, user.name.asStr())
+  req.authUserEmail = try copyBuf(a, user.email.asStr())
+  req.authTokenName = try copyBuf(a, user.tokenName.asStr())
+  req.authTokenAbilities = try copyBuf(a, user.abilities.asStr())
+
+  // Store full AuthUser inside Request extensions.
+  var alloc = a
+  var ptr = match createInit<AuthUser>(&mut alloc, user) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.oom(a)) },
+  }
+  match req.setExtensionRaw(AUTH_USER_EXT_KEY, @cast<*void>(ptr), dropAuthUser, a) {
+    .Ok(_) => {},
+    .Err(err) => {
+      dropAuthUser(@cast<*void>(ptr), a)
+      return .Err(err)
+    },
+  }
+
+  return next.run(req)
+}
+
+pub fn dropAuthBearerCtx(ptr: *void, a: AllocRef) {
+  if (ptr != nullptr) {
+    var alloc = a
+    unsafe {
+      destroy<AuthBearerState>(&mut alloc, @cast<*AuthBearerState>(ptr))
+    }
+  }
+}
+
+/// Bearer token auth middleware verifying SHA-256 hashes in `personal_access_tokens JOIN users`.
+/// Caller owns `entry.ctx` and may release it with `dropAuthBearerCtx`.
+pub fn authBearerMiddleware(sync: SyncAllocRef, db: Arc<Database>) -> Result<MiddlewareEntry, Error> {
+  var state = AuthBearerState { .db = db }
+  var alloc = sync.asAllocRef()
+  var ptr = match createInit<AuthBearerState>(&mut alloc, state) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.oom(sync.asAllocRef())) },
+  }
+  return .Ok(MiddlewareEntry {
+    .name = "AuthBearer",
+    .ctx = @cast<*const void>(ptr),
+    .call = authBearerCall,
+  })
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// Creates a token for a user and returns it. Only its hash is stored, so this is the
+/// one time it can be shown. `abilities` is a JSON array such as `["articles:write"]`.
+pub fn createToken(a: AllocRef, conn: &mut Connection, userId: i64, name: str, abilities: str, now: u64) -> Result<ByteBuf, Error> {
+  var secret: [24]u8 = {}
+  if let .Err(_) = random.fillBytes(secret[..]) {
+    return .Err(Error.internal(a, "the system gave no random bytes"))
+  }
+  var token = ByteBuf.new(a)
+  for (var i: usize = 0; i < 24; i++) {
+    if let .Err(e) = token.push(HEX[@cast<usize>(secret[i] >> 4)]) { return .Err(Error.fromAlloc(a, e)) }
+    if let .Err(e) = token.push(HEX[@cast<usize>(secret[i] & 15)]) { return .Err(Error.fromAlloc(a, e)) }
+  }
+  var hash: [64]u8 = {}
+  sha256Hex(token.asStr(), &mut hash)
+  var at = try timestamp(a, now)
+  var row = try QueryBuilder.table(a, "personal_access_tokens")
+  _ = try row.setI64("user_id", userId)
+  _ = try row.setStr("name", name)
+  _ = try row.setStr("token", hash[..])
+  _ = try row.setStr("abilities", abilities)
+  _ = try row.setStr("created_at", at.asStr())
+  _ = try row.setStr("updated_at", at.asStr())
+  _ = try row.insert(a, conn)
+  return .Ok(token)
+}
+
+/// The table `personal_access_tokens`, for a migration. It needs the table `users`.
+pub fn createTokensTable(a: AllocRef, conn: &Connection) -> Result<bool, Error> {
+  var t = try Blueprint.new(a, "personal_access_tokens")
+  _ = try t.id()
+  _ = try t.foreignId("user_id")
+  _ = try t.constrainedCascade()
+  _ = try t.string("name")
+  _ = try t.string("token")
+  _ = try t.unique()
+  _ = try t.text("abilities")
+  _ = try t.timestamps()
+  return applyBlueprint(conn, &t)
+}

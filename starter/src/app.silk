@@ -1,0 +1,14 @@
+// What the application is made of.
+import laravel { App }
+import api
+import database { MIGRATIONS, seed }
+import pages
+
+pub fn journal() -> App {
+  return {
+    .web = .Some(pages.routes),
+    .api = .Some(api.routes),
+    .migrations = MIGRATIONS[..],
+    .seed = .Some(seed),
+  }
+}

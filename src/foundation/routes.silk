@@ -1,0 +1,265 @@
+// Route registration: groups, named middleware and handlers in one place.
+//
+// Middleware is looked up when a route is added, so a misspelled name stops the
+// application at startup instead of leaving a route open.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
+import std.text
+import auth { authBearerMiddleware, dropAuthBearerCtx }
+import cache { RateLimiter }
+import core.context { Context }
+import core.error { Error }
+import core.str { StrMap }
+import database { Database }
+import http {
+  ExtSlot, Kernel, MiddlewareEntry, MiddlewareWithDrop, Next, Request, Response, RouteHandlerFn, makeNoCtxEntry, throttleMiddleware
+}
+import routing { HttpMethod, Router, verifySigned }
+import session {
+  SessionStore, dropCsrfCtx, dropStartSessionCtx, encryptCookiesMiddleware,
+  startSessionMiddleware, verifyCsrfMiddleware,
+}
+
+pub type MiddlewareFn = *fn(&mut Request, &mut Next, &Context) -> Result<Response, Error>
+
+fn callPlain(raw: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  var f = unsafe { @cast<MiddlewareFn>(raw) }
+  return f(req, next, ctx)
+}
+
+fn varyOnInertia(req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  var res = try next.run(req)
+  if (!res.hasHeader("vary")) { _ = try res.setHeader("vary", "X-Inertia") }
+  return .Ok(res)
+}
+
+fn validateSignature(req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var origin = try req.origin(a)
+  var query: Option<str> = req.query.len() > 0 ? .Some(req.query.asStr()) : .None
+  var none: [0]str = {}
+  _ = try verifySigned(a, ctx.config().appKeyRaw.asStr(), origin.asStr(), req.path.asStr(), query, ctx.nowSecs, none[..0])
+  return next.run(req)
+}
+
+pub owned struct Routes {
+  _sync: SyncAllocRef,
+  _alloc: AllocRef,
+  _router: Router,
+  _limiter: Arc<RateLimiter>,
+  _handlers: Vec<Option<RouteHandlerFn>>,
+  _named: StrMap<MiddlewareEntry>,
+  _stacks: StrMap<Vec<MiddlewareEntry>>,
+  _owned: Vec<ExtSlot>,
+  _depth: usize,
+  _next: Vec<ByteBuf>,
+  _lostName: bool,
+  _fallback: Option<RouteHandlerFn>,
+}
+
+impl Routes {
+  /// Starts with the middleware `auth`, `signed` and `throttle:<requests>,<minutes>`,
+  /// and the group stack `web`: encrypted cookies, sessions and CSRF protection.
+  pub fn new(sync: SyncAllocRef, limiter: Arc<RateLimiter>, db: Arc<Database>, sessions: Arc<SessionStore>) -> Result<Routes, Error> {
+    var a = sync.asAllocRef()
+    var out = Routes {
+      ._sync = sync,
+      ._alloc = a,
+      ._router = Router.new(a),
+      ._limiter = limiter,
+      ._handlers = Vec<Option<RouteHandlerFn>>.new(a),
+      ._named = StrMap<MiddlewareEntry>.new(a),
+      ._stacks = StrMap<Vec<MiddlewareEntry>>.new(a),
+      ._owned = Vec<ExtSlot>.new(a),
+      ._depth = 0,
+      ._next = Vec<ByteBuf>.new(a),
+      ._lostName = false,
+      ._fallback = .None,
+    }
+    var bearer = try authBearerMiddleware(sync, db)
+    _ = try out.own(bearer, dropAuthBearerCtx)
+    _ = try out.setNamed("auth", bearer)
+    _ = try out.alias("signed", validateSignature)
+
+    _ = try out.pushStack("web", encryptCookiesMiddleware())
+    var start = try startSessionMiddleware(sync, sessions)
+    _ = try out.own(start, dropStartSessionCtx)
+    _ = try out.pushStack("web", start)
+    var none: [0]str = {}
+    var csrf = try verifyCsrfMiddleware(sync, none[..0])
+    _ = try out.own(csrf, dropCsrfCtx)
+    _ = try out.pushStack("web", csrf)
+    _ = try out.append("web", varyOnInertia)
+    return .Ok(out)
+  }
+
+  fn own(self: &mut Self, entry: MiddlewareEntry, dropFn: *fn(*void, AllocRef)) -> Result<bool, Error> {
+    if (entry.ctx == nullptr) return .Ok(true)
+    var slot: ExtSlot = { .ptr = @cast<*void>(entry.ctx), .dropFn = dropFn, .alloc = self._alloc }
+    if let .Err(e) = self._owned.push(slot) { return .Err(Error.fromAlloc(self._alloc, e)) }
+    return .Ok(true)
+  }
+
+  fn setNamed(self: &mut Self, name: str, entry: MiddlewareEntry) -> Result<bool, Error> {
+    return match self._named.insert(name, entry) {
+      .Ok(_) => .Ok(true),
+      .Err(e) => .Err(Error.fromAlloc(self._alloc, e)),
+    }
+  }
+
+  fn pushStack(self: &mut Self, group: str, entry: MiddlewareEntry) -> Result<bool, Error> {
+    if (!self._stacks.contains(group)) {
+      if let .Err(e) = self._stacks.insert(group, Vec<MiddlewareEntry>.new(self._alloc)) {
+        return .Err(Error.fromAlloc(self._alloc, e))
+      }
+    }
+    return match self._stacks.getMut(group) {
+      .Some(chain) => match chain.push(entry) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err(Error.fromAlloc(self._alloc, e)),
+      },
+      .None => .Err(Error.internal(self._alloc, "a middleware group is missing")),
+    }
+  }
+
+  /// Names a middleware function for `with` and `group`.
+  pub fn alias(self: &mut Self, name: str, f: MiddlewareFn) -> Result<bool, Error> {
+    return self.setNamed(name, { .name = "Closure", .ctx = @cast<*const void>(f), .call = callPlain })
+  }
+
+  /// Runs a middleware function on every route of the group stack `web` or `api`.
+  pub fn append(self: &mut Self, group: str, f: MiddlewareFn) -> Result<bool, Error> {
+    return self.pushStack(group, { .name = "Closure", .ctx = @cast<*const void>(f), .call = callPlain })
+  }
+
+  /// Makes sure `name` exists. `throttle:60,1` is made on first use.
+  fn resolve(self: &mut Self, name: str) -> Result<bool, Error> {
+    if (self._named.contains(name)) return .Ok(true)
+    if (text.startsWith(name, "throttle:")) {
+      var rest = name[9..]
+      var comma = match text.findByte(rest, ',', 0) { .Some(p) => p, .None => rest.len }
+      var count = match text.parseU64(rest[..comma]) { .Some(n) => n, .None => 0 }
+      var minutes = comma == rest.len ? 1u64 : (match text.parseU64(rest[comma + 1..]) { .Some(n) => n, .None => 0 })
+      if (count > 0 && count <= 0xffffffff && minutes > 0 && minutes <= 525600) {
+        var limit = try throttleMiddleware(self._alloc, self._limiter.clone(), @cast<u32>(count), minutes * 60, name)
+        if let .Err(e) = self._owned.push(limit.slot) { return .Err(Error.fromAlloc(self._alloc, e)) }
+        return self.setNamed(name, limit.entry)
+      }
+    }
+    var msg = ByteBuf.new(self._alloc)
+    _ = msg.pushStr("unknown middleware '")
+    _ = msg.pushStr(name)
+    _ = msg.push('\'')
+    return .Err(Error.internal(self._alloc, msg.asStr()))
+  }
+
+  /// Adds middleware to the next route only: `try r.with("auth").get(...)`.
+  pub fn with(self: &mut Self, name: str) -> &mut Self {
+    // `add` refuses the route if the name couldn't be kept.
+    match ByteBuf.fromStr(self._alloc, name) {
+      .Ok(b) => {
+        if let .Err(_) = self._next.push(b) { self._lostName = true }
+      },
+      .Err(_) => { self._lostName = true },
+    }
+    return self
+  }
+
+  /// Opens a group, up to the matching `end`. Its prefix and middleware
+  /// apply to every route inside.
+  pub fn group(self: &mut Self, prefix: str, middleware: &[str]) -> Result<bool, Error> {
+    for (var i: usize = 0; i < middleware.len; i++) { _ = try self.resolve(middleware[i]) }
+    return self.open(prefix, "", middleware)
+  }
+
+  fn open(self: &mut Self, prefix: str, stack: str, middleware: &[str]) -> Result<bool, Error> {
+    _ = try self._router.pushGroup(prefix, stack, middleware)
+    self._depth += 1
+    return .Ok(true)
+  }
+
+  pub fn end(self: &mut Self) -> Result<bool, Error> {
+    if (self._depth == 0) return .Err(Error.internal(self._alloc, "end() has no matching group()"))
+    self._router.popGroup()
+    self._depth -= 1
+    return .Ok(true)
+  }
+
+  fn add(self: &mut Self, method: HttpMethod, uri: str, name: str, handler: RouteHandlerFn) -> Result<bool, Error> {
+    if (self._lostName) return .Err(Error.oom(self._alloc))
+    var wanted = replace(&mut self._next, Vec<ByteBuf>.new(self._alloc))
+    var names = Vec<str>.new(self._alloc)
+    for (var i: usize = 0; i < wanted.len(); i++) {
+      _ = try self.resolve(wanted.at(i).asStr())
+      if let .Err(e) = names.push(wanted.at(i).asStr()) { return .Err(Error.fromAlloc(self._alloc, e)) }
+    }
+    var id = try self._router.addRoute(method, uri, name, names.asSlice())
+    while (self._handlers.len() <= id) {
+      if let .Err(e) = self._handlers.push(.None) { return .Err(Error.fromAlloc(self._alloc, e)) }
+    }
+    self._handlers.asMutSlice()[id] = .Some(handler)
+    return .Ok(true)
+  }
+
+  pub fn get(self: &mut Self, uri: str, name: str, handler: RouteHandlerFn) -> Result<bool, Error> {
+    return self.add(.Get, uri, name, handler)
+  }
+
+  pub fn post(self: &mut Self, uri: str, name: str, handler: RouteHandlerFn) -> Result<bool, Error> {
+    return self.add(.Post, uri, name, handler)
+  }
+
+  pub fn put(self: &mut Self, uri: str, name: str, handler: RouteHandlerFn) -> Result<bool, Error> {
+    return self.add(.Put, uri, name, handler)
+  }
+
+  pub fn patch(self: &mut Self, uri: str, name: str, handler: RouteHandlerFn) -> Result<bool, Error> {
+    return self.add(.Patch, uri, name, handler)
+  }
+
+  pub fn delete(self: &mut Self, uri: str, name: str, handler: RouteHandlerFn) -> Result<bool, Error> {
+    return self.add(.Delete, uri, name, handler)
+  }
+
+  pub fn any(self: &mut Self, uri: str, name: str, handler: RouteHandlerFn) -> Result<bool, Error> {
+    return self.add(.Any, uri, name, handler)
+  }
+
+  /// Answers GET requests that match no route, with the `web` middleware.
+  pub fn fallback(self: &mut Self, handler: RouteHandlerFn) { self._fallback = .Some(handler) }
+
+  /// Runs `f` inside the group stack `stack`.
+  pub fn within(self: &mut Self, prefix: str, stack: str, f: *fn(&mut Routes) -> Result<bool, Error>) -> Result<bool, Error> {
+    var none: [0]str = {}
+    var before = self._depth
+    _ = try self.open(prefix, stack, none[..0])
+    _ = try f(self)
+    if (self._depth != before + 1) return .Err(Error.internal(self._alloc, "a route group has no end()"))
+    return self.end()
+  }
+
+  /// Moves everything into a kernel.
+  pub fn finish(self: Self) -> Result<Kernel, Error> {
+    var all = self
+    var a = all._alloc
+    if (all._next.len() > 0) return .Err(Error.internal(a, "with() has no route after it"))
+    var router = match Arc<Router>.new(all._sync, all._router) {
+      .Ok(v) => v,
+      .Err(_) => { return .Err(Error.oom(a)) },
+    }
+    var kernel = try Kernel.new(a, router)
+    kernel.handlers = all._handlers
+    kernel.middlewareByName = all._named
+    kernel.groupMiddleware = all._stacks
+    kernel.ownedMiddlewareCtx = all._owned
+    match all._fallback {
+      .Some(f) => { _ = try kernel.setFallback(f, "web") },
+      .None => {},
+    }
+    return .Ok(kernel)
+  }
+}

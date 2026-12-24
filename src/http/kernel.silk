@@ -1,0 +1,349 @@
+// HTTP Kernel matching upstream `src/foundation/kernel.rs`.
+// Applies TrustProxies, trailing-slash trimming, X-Request-Id, /up health
+// short-circuit, global middleware pipeline, Router radix dispatch, group +
+// route middleware pipeline, 404 fallback / 405 Allow, and Set-Cookie emission.
+import std.collections { ByteBuf, Vec }
+import std.encoding.hex
+import std.mem.allocator { AllocRef }
+import std.random
+import std.sync.arc { Arc }
+import std.text
+import std.text.utf8
+import std.time
+import std.uri.percent
+import core.context { Context }
+import core.error { AppError, Error }
+import core.str { StrMap, StrPair }
+import http.middleware {
+  MiddlewareWithDrop, TrustProxies,
+  convertEmptyStringsToNullMiddleware, handleCorsMiddleware,
+  securityHeadersMiddleware, spoofMethodsMiddleware,
+  trimStringsMiddleware, trustHostsMiddleware,
+}
+import http.pipeline { MiddlewareEntry, Next, RouteHandlerFn, runPipeline }
+import http.request { ExtSlot, Request, extDropNoop }
+import http.response { Response }
+import routing.router { DispatchLookup, HttpMethod, Router }
+
+const HEALTHY_HTML: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Application up</title>\n<style>html{min-height:100%;background:linear-gradient(oklch(84.5% 0.143 164.978),#fff)}</style></head><body></body></html>"
+const KERNEL_EXT_KEY: str = "__laravel.kernel"
+
+pub owned struct Kernel {
+  pub alloc: AllocRef,
+  pub proxies: TrustProxies,
+  pub healthPath: Option<ByteBuf>,
+  pub globalMiddleware: Vec<MiddlewareEntry>,
+  pub groupMiddleware: StrMap<Vec<MiddlewareEntry>>,
+  pub middlewareByName: StrMap<MiddlewareEntry>,
+  pub handlers: Vec<Option<RouteHandlerFn>>,
+  pub fallback: Option<RouteHandlerFn>,
+  pub fallbackGroup: ByteBuf,
+  pub router: Arc<Router>,
+  pub ownedMiddlewareCtx: Vec<ExtSlot>,
+}
+
+unsafe impl Send for Kernel {}
+unsafe impl Sync for Kernel {}
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")),
+  }
+}
+
+fn isValidRequestId(id: str) -> bool {
+  if (id.len == 0 || id.len > 128) return false
+  for (var i: usize = 0; i < id.len; i++) {
+    var c = id[i]
+    var ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':'
+    if (!ok) return false
+  }
+  return true
+}
+
+fn requestIdOf(a: AllocRef, req: &Request) -> Result<ByteBuf, Error> {
+  match req.header("x-request-id") {
+    .Some(existing) => {
+      if (isValidRequestId(existing)) return copyBuf(a, existing)
+    },
+    .None => {},
+  }
+  var bytes: [16]u8 = {}
+  if let .Err(_) = random.fillBytes(bytes[..]) {
+    var ns = time.unixNowNs()
+    for (var i: usize = 0; i < 8; i++) {
+      bytes[i] = @cast<u8>((ns >> @cast<u64>(56 - i * 8)) & 0xFFu64)
+      bytes[i + 8] = @cast<u8>((ns >> @cast<u64>(i * 8)) & 0xFFu64)
+    }
+  }
+  var hexBuf: [32]u8 = {}
+  _ = hex.encode(bytes[..], hexBuf[..])
+  var s: str = hexBuf[..]
+  return copyBuf(a, s)
+}
+
+fn trimTrailingSlashes(a: AllocRef, req: &mut Request) -> Result<bool, Error> {
+  var p = req.path.asStr()
+  if (p.len <= 1 || p[p.len - 1] != '/') return .Ok(false)
+  var end = p.len
+  while (end > 1 && p[end - 1] == '/') end--
+  var trimmed = try copyBuf(a, p[..end])
+  req.path = trimmed
+  return .Ok(true)
+}
+
+fn dispatchRouteCall(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var kPtrOpt = req.extensionRaw(KERNEL_EXT_KEY)
+  var k = match kPtrOpt {
+    .Some(p) => unsafe { @cast<*const Kernel>(p) },
+    .None => { return .Err(Error.internal(req.alloc, "kernel missing on request")) },
+  }
+  return unsafe { (*k).dispatchRouted(req, ctx) }
+}
+
+/// Handlers see `a b` for `/files/a%20b`. A value with a bad escape stays as it was sent.
+fn decodeParams(a: AllocRef, params: Vec<StrPair>) -> Result<Vec<StrPair>, Error> {
+  var out = params
+  for (var i: usize = 0; i < out.len(); i++) {
+    var raw = out.at(i).val.asStr()
+    match text.findByte(raw, '%', 0) { .Some(_) => {}, .None => { continue } }
+    var plain = match percent.decode(a, raw) {
+      .Ok(b) => b,
+      .Err(e) => {
+        if (e == .OutOfMemory) return .Err(Error.oom(a))
+        continue
+      },
+    }
+    var at: usize = 0
+    while (true) {
+      match utf8.next(plain.asStr(), &mut at) {
+        .Ok(c) => match c { .Some(_) => {}, .None => { break } },
+        .Err(_) => { return .Err(Error.badRequest(a, "The address is not valid UTF-8.")) },
+      }
+    }
+    out.asMutSlice()[i].val = plain
+  }
+  return .Ok(out)
+}
+
+impl Kernel {
+  pub fn new(a: AllocRef, router: Arc<Router>) -> Result<Self, Error> {
+    var hp = try copyBuf(a, "/up")
+    var k: Kernel = {
+      .alloc = a,
+      .proxies = TrustProxies.none(a),
+      .healthPath = .Some(hp),
+      .globalMiddleware = Vec<MiddlewareEntry>.new(a),
+      .groupMiddleware = StrMap<Vec<MiddlewareEntry>>.new(a),
+      .middlewareByName = StrMap<MiddlewareEntry>.new(a),
+      .handlers = Vec<Option<RouteHandlerFn>>.new(a),
+      .fallback = .None,
+      .fallbackGroup = ByteBuf.new(a),
+      .router = router,
+      .ownedMiddlewareCtx = Vec<ExtSlot>.new(a),
+    }
+    return .Ok(k)
+  }
+
+  /// Registers the default global middleware order matching upstream Laravel Rust:
+  /// SecurityHeaders -> TrustHosts -> HandleCors -> SpoofMethods -> TrimStrings -> ConvertEmptyStringsToNull.
+  pub fn installDefaultGlobalMiddleware(self: &mut Self) -> Result<bool, Error> {
+    _ = try self.addGlobal(securityHeadersMiddleware())
+    _ = try self.addGlobal(trustHostsMiddleware())
+    _ = try self.addGlobal(handleCorsMiddleware())
+    _ = try self.addGlobal(spoofMethodsMiddleware())
+    _ = try self.addGlobal(trimStringsMiddleware())
+    _ = try self.addGlobal(convertEmptyStringsToNullMiddleware())
+    return .Ok(true)
+  }
+
+  pub fn addGlobal(self: &mut Self, entry: MiddlewareEntry) -> Result<bool, Error> {
+    if let .Err(_) = self.globalMiddleware.push(entry) {
+      return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+    }
+    return .Ok(true)
+  }
+
+  pub fn addGlobalOwned(self: &mut Self, mw: MiddlewareWithDrop) -> Result<bool, Error> {
+    if let .Err(_) = self.ownedMiddlewareCtx.push(mw.slot) {
+      return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+    }
+    return self.addGlobal(mw.entry)
+  }
+
+  pub fn registerMiddleware(self: &mut Self, name: str, entry: MiddlewareEntry) -> Result<bool, Error> {
+    return match self.middlewareByName.insert(name, entry) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")),
+    }
+  }
+
+  pub fn registerMiddlewareOwned(self: &mut Self, name: str, mw: MiddlewareWithDrop) -> Result<bool, Error> {
+    if let .Err(_) = self.ownedMiddlewareCtx.push(mw.slot) {
+      return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+    }
+    return self.registerMiddleware(name, mw.entry)
+  }
+
+  pub fn setGroupMiddleware(self: &mut Self, group: str, chain: Vec<MiddlewareEntry>) -> Result<bool, Error> {
+    return match self.groupMiddleware.insert(group, chain) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory")),
+    }
+  }
+
+  pub fn setHandler(self: &mut Self, routeId: usize, handler: RouteHandlerFn) -> Result<bool, Error> {
+    while (self.handlers.len() <= routeId) {
+      if let .Err(_) = self.handlers.push(.None) {
+        return .Err(Error.fromKind(self.alloc, AppError.OutOfMemory, "out of memory"))
+      }
+    }
+    self.handlers.asMutSlice()[routeId] = .Some(handler)
+    return .Ok(true)
+  }
+
+  pub fn setFallback(self: &mut Self, handler: RouteHandlerFn, group: str) -> Result<bool, Error> {
+    self.fallback = .Some(handler)
+    self.fallbackGroup = try copyBuf(self.alloc, group)
+    return .Ok(true)
+  }
+
+  fn buildRouteChain(self: &Self, a: AllocRef, groupName: str, mwNames: &[ByteBuf]) -> Result<Vec<MiddlewareEntry>, Error> {
+    var chain = Vec<MiddlewareEntry>.new(a)
+    if (groupName.len > 0) {
+      match self.groupMiddleware.get(groupName) {
+        .Some(grpVec) => {
+          var slice = grpVec.asSlice()
+          for (var i: usize = 0; i < slice.len; i++) {
+            if let .Err(_) = chain.push(slice[i]) {
+              return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory"))
+            }
+          }
+        },
+        .None => {},
+      }
+    }
+    for (var i: usize = 0; i < mwNames.len; i++) {
+      var name = mwNames[i].asStr()
+      match self.middlewareByName.get(name) {
+        .Some(entry) => {
+          if let .Err(_) = chain.push(*entry) {
+            return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory"))
+          }
+        },
+        .None => { return .Err(Error.internal(a, "a route names middleware that isn't registered")) },
+      }
+    }
+    return .Ok(chain)
+  }
+
+  fn dispatchRouted(self: &Self, req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+    var a = req.alloc
+    var lookup = self.router.get().lookup(a, req.method, req.path.asStr())
+    return match lookup {
+      .Matched(m) => {
+        var meta = &self.router.get().routes.asSlice()[m.routeId]
+        req.routeParams = try decodeParams(a, m.params)
+        req.routeName = try copyBuf(a, meta.name.asStr())
+        req.routeGroup = try copyBuf(a, meta.group.asStr())
+        if (m.routeId >= self.handlers.len()) {
+          return .Err(Error.internal(a, "route handler not registered"))
+        }
+        var handler = match self.handlers.asSlice()[m.routeId] {
+          .Some(h) => h,
+          .None => { return .Err(Error.internal(a, "route handler missing")) },
+        }
+        var routeChain = try self.buildRouteChain(a, meta.group.asStr(), meta.middlewareNames.asSlice())
+        var emptyGlobal: [0]MiddlewareEntry = {}
+        var res = runPipeline(a, emptyGlobal[..0], routeChain.asSlice(), handler, req, ctx)
+        return .Ok(res)
+      },
+      .MethodNotAllowed(allowCsv) => {
+        var err = Error.fromKind(a, AppError.MethodNotAllowed, "Method Not Allowed")
+        err.allow = allowCsv
+        match self.router.get().refusedRouteAt(a, req.path.asStr()) {
+          .Some(rid) => {
+            var meta = &self.router.get().routes.asSlice()[rid]
+            if (text.eq(meta.group.asStr(), "api")) {
+              return Response.fromError(a, &err)
+            }
+          },
+          .None => {},
+        }
+        return Response.fromErrorForRequest(a, &err, req)
+      },
+      .NotFound => {
+        match self.fallback {
+          .Some(fb) => {
+            if (req.method == HttpMethod.Get || req.method == HttpMethod.Head) {
+              var grp = self.fallbackGroup.asStr()
+              req.routeGroup = try copyBuf(a, grp)
+              var emptyNames = Vec<ByteBuf>.new(a)
+              var routeChain = try self.buildRouteChain(a, grp, emptyNames.asSlice())
+              var emptyGlobal: [0]MiddlewareEntry = {}
+              var res = runPipeline(a, emptyGlobal[..0], routeChain.asSlice(), fb, req, ctx)
+              return .Ok(res)
+            }
+            return Response.fromErrorForRequest(a, &Error.fromKind(a, AppError.NotFound, "Not Found"), req)
+          },
+          .None => {
+            return Response.fromErrorForRequest(a, &Error.fromKind(a, AppError.NotFound, "Not Found"), req)
+          },
+        }
+      },
+    }
+  }
+
+  fn isHealthCheck(self: &Self, req: &Request) -> bool {
+    if (req.method != HttpMethod.Get && req.method != HttpMethod.Head) return false
+    return match &self.healthPath {
+      .Some(hp) => text.eq(req.path.asStr(), hp.asStr()),
+      .None => false,
+    }
+  }
+
+  /// Main entry point: runs TrustProxies, trailing-slash trim, /up short-circuit,
+  /// global middleware -> router -> group/route middleware -> handler, cookies, and X-Request-Id.
+  pub fn handle(self: &Self, req: &mut Request, ctx: &Context) -> Response {
+    var a = req.alloc
+    self.proxies.apply(req)
+    _ = trimTrailingSlashes(a, req)
+
+    var reqId = match requestIdOf(a, req) {
+      .Ok(b) => b,
+      .Err(_) => ByteBuf.new(a),
+    }
+
+    // `/up` health check short-circuits before global security headers (matching upstream kernel.rs:402).
+    if (self.isHealthCheck(req)) {
+      var res = match Response.html(a, 200, HEALTHY_HTML) {
+        .Ok(r) => r,
+        .Err(_) => Response.fatal500(a),
+      }
+      if (reqId.len() > 0) {
+        _ = res.setHeaderIfMissing("x-request-id", reqId.asStr())
+      }
+      if (req.method == HttpMethod.Head) res.body.clear()
+      return res
+    }
+
+    // Attach non-owning kernel pointer for the terminal dispatch step of global pipeline.
+    var kPtr = @cast<*void>(self)
+    _ = req.setExtensionRaw(KERNEL_EXT_KEY, kPtr, extDropNoop, a)
+
+    var emptyRoute: [0]MiddlewareEntry = {}
+    var res = runPipeline(a, self.globalMiddleware.asSlice(), emptyRoute[..0], dispatchRouteCall, req, ctx)
+
+    _ = req.removeExtensionRaw(KERNEL_EXT_KEY)
+    _ = res.serializeCookies()
+    if (reqId.len() > 0) {
+      _ = res.setHeaderIfMissing("x-request-id", reqId.asStr())
+    }
+    if (req.method == HttpMethod.Head) {
+      res.body.clear()
+    }
+    return res
+  }
+}

@@ -1,0 +1,827 @@
+// Built-in HTTP middleware matching upstream `crates/http/src/http/middleware/`.
+// Every middleware is exported both as a typed struct and via `MiddlewareEntry`
+// constructors so `Kernel` dispatches them dynamically through `Next.run`.
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef, createInit, destroy }
+import std.sync.arc { Arc }
+import std.text
+import cache.rate_limiter { RateLimiter, RateLimitResult }
+import core.config { Config, CorsConfig }
+import core.context { Context }
+import core.error { AppError, Error }
+import core.str { asciiLower }
+import http.pipeline { MiddlewareEntry, Next }
+import http.request {
+  BodyKind, DEFAULT_MAX_BODY_BYTES, ExtSlot, InputTransform, Request, hostOfUrl, strResembles,
+}
+import http.response { Response }
+import routing.router { HttpMethod }
+
+const FORWARDED_HEADERS: [6]str = {
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-port",
+  "x-forwarded-prefix",
+  "x-forwarded-proto",
+}
+
+const PASSWORD_FIELDS: [3]str = {
+  "password",
+  "password_confirmation",
+  "current_password",
+}
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")),
+  }
+}
+
+fn copyBufLower(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match asciiLower(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")),
+  }
+}
+
+// --- Helper to box a Send+Sync middleware context for Kernel ownership ---
+pub struct MiddlewareWithDrop {
+  pub entry: MiddlewareEntry,
+  pub slot: ExtSlot,
+}
+
+pub fn makeNoCtxEntry(name: str, call: *fn(*const void, &mut Request, &mut Next, &Context) -> Result<Response, Error>) -> MiddlewareEntry {
+  var e: MiddlewareEntry = { .name = name, .ctx = nullptr, .call = call }
+  return e
+}
+
+// --- TrustProxies ---
+struct IpNetV4 {
+  addr: u32,
+  mask: u32,
+}
+
+fn parseIpv4(s: str) -> Option<u32> {
+  var trimmed = text.trimAscii(s)
+  var parts: [4]u32 = { 0, 0, 0, 0 }
+  var partIdx: usize = 0
+  var pos: usize = 0
+  while (pos <= trimmed.len && partIdx < 4) {
+    var end = trimmed.len
+    match text.findByte(trimmed, '.', pos) {
+      .Some(dot) => { end = dot },
+      .None => {},
+    }
+    var seg = trimmed[pos..end]
+    if (seg.len == 0 || seg.len > 3) return .None
+    var val: u32 = 0
+    for (var i: usize = 0; i < seg.len; i++) {
+      var c = seg[i]
+      if (c < '0' || c > '9') return .None
+      val = val * 10 + @cast<u32>(c - '0')
+    }
+    if (val > 255) return .None
+    parts[partIdx] = val
+    partIdx++
+    if (end == trimmed.len) {
+      if (partIdx != 4) return .None
+      return .Some((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3])
+    }
+    pos = end + 1
+  }
+  return .None
+}
+
+fn parseIpNetV4(spec: str) -> Option<IpNetV4> {
+  var s = text.trimAscii(spec)
+  match text.findByte(s, '/', 0) {
+    .Some(slash) => {
+      var ip = match parseIpv4(s[..slash]) {
+        .Some(v) => v,
+        .None => { return .None },
+      }
+      var prefix = match text.parseU64(s[slash + 1..]) {
+        .Some(v) => v,
+        .None => { return .None },
+      }
+      if (prefix > 32) return .None
+      var mask: u32 = prefix == 0 ? 0 : (0xFFFFFFFFu32 << @cast<u32>(32 - prefix))
+      var net: IpNetV4 = { .addr = ip & mask, .mask = mask }
+      return .Some(net)
+    },
+    .None => {
+      var ip = match parseIpv4(s) {
+        .Some(v) => v,
+        .None => { return .None },
+      }
+      var net: IpNetV4 = { .addr = ip, .mask = 0xFFFFFFFFu32 }
+      return .Some(net)
+    },
+  }
+}
+
+pub enum ProxyPolicy : u8 { None, All, List }
+
+pub owned struct TrustProxies {
+  pub policy: ProxyPolicy,
+  pub networks: Vec<ByteBuf>,
+  pub ignoredHeaders: Vec<ByteBuf>,
+}
+
+unsafe impl Send for TrustProxies {}
+unsafe impl Sync for TrustProxies {}
+
+impl TrustProxies {
+  pub fn none(a: AllocRef) -> Self {
+    var tp: TrustProxies = {
+      .policy = ProxyPolicy.None,
+      .networks = Vec<ByteBuf>.new(a),
+      .ignoredHeaders = Vec<ByteBuf>.new(a),
+    }
+    return tp
+  }
+
+  pub fn all(a: AllocRef) -> Self {
+    var tp: TrustProxies = {
+      .policy = ProxyPolicy.All,
+      .networks = Vec<ByteBuf>.new(a),
+      .ignoredHeaders = Vec<ByteBuf>.new(a),
+    }
+    return tp
+  }
+
+  /// Trusts the listed addresses and IPv4 ranges, or every peer when the list has `*`.
+  pub fn only(a: AllocRef, networks: Vec<ByteBuf>) -> Self {
+    var policy = networks.len() == 0 ? ProxyPolicy.None : ProxyPolicy.List
+    var slice = networks.asSlice()
+    for (var i: usize = 0; i < slice.len; i++) {
+      if (text.eq(slice[i].asStr(), "*")) { policy = ProxyPolicy.All }
+    }
+    var tp: TrustProxies = {
+      .policy = policy,
+      .networks = networks,
+      .ignoredHeaders = Vec<ByteBuf>.new(a),
+    }
+    return tp
+  }
+
+  pub fn trustsIp(self: &Self, ipStr: str) -> bool {
+    if (self.policy == ProxyPolicy.None) return false
+    if (self.policy == ProxyPolicy.All) return true
+    var ipV4 = parseIpv4(ipStr)
+    var slice = self.networks.asSlice()
+    for (var i: usize = 0; i < slice.len; i++) {
+      var entry = slice[i].asStr()
+      if (text.eq(entry, ipStr)) return true
+      match ipV4 {
+        .Some(ip) => {
+          match parseIpNetV4(entry) {
+            .Some(net) => {
+              if ((ip & net.mask) == net.addr) return true
+            },
+            .None => {},
+          }
+        },
+        .None => {},
+      }
+    }
+    return false
+  }
+
+  fn isIgnoredHeader(self: &Self, h: str) -> bool {
+    var slice = self.ignoredHeaders.asSlice()
+    for (var i: usize = 0; i < slice.len; i++) {
+      if (text.eqIgnoreAsciiCase(slice[i].asStr(), h)) return true
+    }
+    return false
+  }
+
+  /// Strips untrusted forwarded headers and resolves client IP from `X-Forwarded-For`.
+  pub fn apply(self: &Self, req: &mut Request) {
+    var peerBuf = match req.peerIp.clone(req.alloc) {
+      .Ok(b) => b,
+      .Err(_) => { return },
+    }
+    var peer = peerBuf.asStr()
+    var trusted = peer.len > 0 && self.trustsIp(peer)
+    if (!trusted) {
+      for (var i: usize = 0; i < 6; i++) {
+        req.removeHeader(FORWARDED_HEADERS[i])
+      }
+      if (peer.len > 0) {
+        if let .Ok(b) = copyBuf(req.alloc, peer) {
+          req.clientIp = b
+        }
+      }
+      return
+    }
+    for (var i: usize = 0; i < 6; i++) {
+      if (self.isIgnoredHeader(FORWARDED_HEADERS[i])) {
+        req.removeHeader(FORWARDED_HEADERS[i])
+      }
+    }
+    // Parse X-Forwarded-For entries right-to-left, picking first non-trusted proxy IP.
+    var addrs = Vec<ByteBuf>.new(req.alloc)
+    for (var i: usize = 0; i < req.headers.len(); i++) {
+      if (text.eqIgnoreAsciiCase(req.headers.asSlice()[i].key.asStr(), "x-forwarded-for")) {
+        var val = req.headers.asSlice()[i].val.asStr()
+        var pos: usize = 0
+        while (pos <= val.len) {
+          var end = val.len
+          match text.findByte(val, ',', pos) {
+            .Some(c) => { end = c },
+            .None => {},
+          }
+          var entry = text.trimAscii(val[pos..end])
+          if (entry.len > 0) {
+            if let .Ok(b) = copyBuf(req.alloc, entry) {
+              _ = addrs.push(b)
+            }
+          }
+          if (end == val.len) break
+          pos = end + 1
+        }
+      }
+    }
+    var chosen: Option<str> = .None
+    var i = addrs.len()
+    while (i > 0) {
+      i--
+      var candidate = addrs.asSlice()[i].asStr()
+      var isSelfProxy = false
+      if (self.policy == ProxyPolicy.All) {
+        isSelfProxy = text.eq(candidate, peer)
+      } else {
+        isSelfProxy = self.trustsIp(candidate)
+      }
+      if (!isSelfProxy) {
+        chosen = .Some(candidate)
+        break
+      }
+    }
+    match chosen {
+      .Some(ip) => {
+        if let .Ok(b) = copyBuf(req.alloc, ip) {
+          req.clientIp = b
+        }
+      },
+      .None => {
+        if (addrs.len() > 0) {
+          if let .Ok(b) = copyBuf(req.alloc, addrs.asSlice()[0].asStr()) {
+            req.clientIp = b
+          }
+        }
+      },
+    }
+    _ = req.refreshOriginFromHeaders()
+  }
+}
+
+// --- TrustHosts ---
+pub owned struct TrustHostsCfg {
+  pub mode: u8, // 0 = AppUrl, 1 = Only, 2 = Any
+  pub hosts: Vec<ByteBuf>,
+}
+
+unsafe impl Send for TrustHostsCfg {}
+unsafe impl Sync for TrustHostsCfg {}
+
+fn isSubdomain(host: str, parent: str) -> bool {
+  if (host.len <= parent.len + 1) return false
+  var prefixLen = host.len - parent.len
+  if (host[prefixLen - 1] != '.') return false
+  return text.eqIgnoreAsciiCase(host[prefixLen..], parent)
+}
+
+fn matchHostPattern(pattern: str, host: str) -> bool {
+  if (text.startsWith(pattern, "*.")) {
+    return isSubdomain(host, pattern[2..])
+  }
+  return text.eqIgnoreAsciiCase(host, pattern)
+}
+
+fn trustHostsCall(rawCtx: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  var cfg = ctx.config()
+  var env = cfg.appEnv.asStr()
+  if (text.eqIgnoreAsciiCase(env, "local") || text.eqIgnoreAsciiCase(env, "testing")) {
+    return next.run(req)
+  }
+  var host = req.hostOnly()
+  var trusted = false
+  if (rawCtx == nullptr) {
+    var appHost = hostOfUrl(cfg.appUrl.asStr())
+    trusted = text.eqIgnoreAsciiCase(host, appHost) || isSubdomain(host, appHost)
+  } else {
+    var th = unsafe { @cast<*const TrustHostsCfg>(rawCtx) }
+    var mode = unsafe { (*th).mode }
+    if (mode == 2) {
+      trusted = true
+    } else if (mode == 0) {
+      var appHost = hostOfUrl(cfg.appUrl.asStr())
+      trusted = text.eqIgnoreAsciiCase(host, appHost) || isSubdomain(host, appHost)
+    } else {
+      var slice = unsafe { (*th).hosts.asSlice() }
+      for (var i: usize = 0; i < slice.len; i++) {
+        if (matchHostPattern(slice[i].asStr(), host)) {
+          trusted = true
+          break
+        }
+      }
+    }
+  }
+  if (!trusted) {
+    return .Err(Error.fromKind(req.alloc, AppError.BadRequest, "Bad request."))
+  }
+  return next.run(req)
+}
+
+pub fn trustHostsMiddleware() -> MiddlewareEntry {
+  return makeNoCtxEntry("TrustHosts", trustHostsCall)
+}
+
+fn dropTrustHostsCfg(p: *void, a: AllocRef) {
+  var mutA = a
+  unsafe { destroy<TrustHostsCfg>(&mut mutA, @cast<*TrustHostsCfg>(p)) }
+}
+
+pub fn trustHostsOnlyMiddleware(a: AllocRef, hosts: &[str]) -> Result<MiddlewareWithDrop, Error> {
+  var list = Vec<ByteBuf>.new(a)
+  var mode: u8 = 1
+  for (var i: usize = 0; i < hosts.len; i++) {
+    if (text.eq(hosts[i], "*")) {
+      mode = 2
+      break
+    }
+    var b = try copyBufLower(a, hosts[i])
+    if let .Err(_) = list.push(b) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+  }
+  var cfg: TrustHostsCfg = { .mode = mode, .hosts = list }
+  var mutA = a
+  var ptr = match createInit<TrustHostsCfg>(&mut mutA, cfg) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) },
+  }
+  var entry: MiddlewareEntry = { .name = "TrustHosts", .ctx = @cast<*const void>(ptr), .call = trustHostsCall }
+  var slot: ExtSlot = { .ptr = @cast<*void>(ptr), .dropFn = dropTrustHostsCfg, .alloc = a }
+  var res: MiddlewareWithDrop = { .entry = entry, .slot = slot }
+  return .Ok(res)
+}
+
+// --- SecurityHeaders ---
+pub fn applySecurityHeaders(res: &mut Response) -> Result<bool, Error> {
+  _ = try res.setHeaderIfMissing("x-frame-options", "SAMEORIGIN")
+  _ = try res.setHeaderIfMissing("x-content-type-options", "nosniff")
+  return .Ok(true)
+}
+
+fn securityHeadersCall(rawCtx: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  _ = rawCtx
+  _ = ctx
+  var res = try next.run(req)
+  _ = try applySecurityHeaders(&mut res)
+  return .Ok(res)
+}
+
+pub fn securityHeadersMiddleware() -> MiddlewareEntry {
+  return makeNoCtxEntry("SecurityHeaders", securityHeadersCall)
+}
+
+// --- HandleCors ---
+fn matchesCorsPath(req: &Request, cors: &CorsConfig) -> bool {
+  var slice = cors.paths.asSlice()
+  for (var i: usize = 0; i < slice.len; i++) {
+    if (req.resembles(slice[i].asStr())) return true
+  }
+  return false
+}
+
+fn isPreflight(req: &Request) -> bool {
+  return req.method == HttpMethod.Options && req.hasHeader("access-control-request-method")
+}
+
+fn originIsListed(cors: &CorsConfig, origin: str) -> bool {
+  var slice = cors.allowedOrigins.asSlice()
+  for (var i: usize = 0; i < slice.len; i++) {
+    if (text.eqIgnoreAsciiCase(slice[i].asStr(), origin)) return true
+  }
+  return false
+}
+
+fn applyCorsCommonHeaders(res: &mut Response, cors: &CorsConfig, reqOrigin: Option<str>) -> Result<bool, Error> {
+  var a = res.alloc
+  // A listed origin is echoed back, and so is any origin when credentials are allowed.
+  var mirrorOrigin = !cors.allowAnyOrigin || cors.credentials
+  var allowed = match reqOrigin {
+    .Some(o) => cors.allowAnyOrigin || originIsListed(cors, o),
+    .None => false,
+  }
+  var vary = ByteBuf.new(a)
+  if (mirrorOrigin) {
+    _ = vary.pushStr("origin")
+  }
+  if (cors.allowAnyMethod) {
+    if (vary.len() > 0) _ = vary.pushStr(", ")
+    _ = vary.pushStr("access-control-request-method")
+  }
+  if (cors.allowAnyHeader) {
+    if (vary.len() > 0) _ = vary.pushStr(", ")
+    _ = vary.pushStr("access-control-request-headers")
+  }
+  if (vary.len() > 0) {
+    _ = try res.addHeader("vary", vary.asStr())
+  }
+  if (cors.credentials && (allowed || cors.allowAnyOrigin)) {
+    _ = try res.setHeader("access-control-allow-credentials", "true")
+  }
+  if (mirrorOrigin) {
+    match reqOrigin {
+      .Some(o) => {
+        if (allowed) { _ = try res.setHeader("access-control-allow-origin", o) }
+      },
+      .None => {},
+    }
+  } else if (cors.allowAnyOrigin) {
+    _ = try res.setHeader("access-control-allow-origin", "*")
+  }
+  return .Ok(true)
+}
+
+fn handleCorsCall(rawCtx: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  _ = rawCtx
+  var cors = &ctx.config().cors
+  if (!matchesCorsPath(req, cors)) {
+    return next.run(req)
+  }
+  var reqOrigin = req.header("origin")
+  if (isPreflight(req)) {
+    var res = try Response.empty(req.alloc, 200)
+    match req.header("access-control-request-method") {
+      .Some(m) => {
+        if (cors.allowAnyMethod) {
+          _ = try res.setHeader("access-control-allow-methods", m)
+        }
+      },
+      .None => {},
+    }
+    match req.header("access-control-request-headers") {
+      .Some(h) => {
+        if (cors.allowAnyHeader) {
+          _ = try res.setHeader("access-control-allow-headers", h)
+        }
+      },
+      .None => {},
+    }
+    var maxAgeBuf = ByteBuf.new(req.alloc)
+    _ = maxAgeBuf.pushU64(cors.maxAge)
+    _ = try res.setHeader("access-control-max-age", maxAgeBuf.asStr())
+    _ = try applyCorsCommonHeaders(&mut res, cors, reqOrigin)
+    return .Ok(res)
+  }
+
+  var res = try next.run(req)
+  _ = try applyCorsCommonHeaders(&mut res, cors, reqOrigin)
+  return .Ok(res)
+}
+
+pub fn handleCorsMiddleware() -> MiddlewareEntry {
+  return makeNoCtxEntry("HandleCors", handleCorsCall)
+}
+
+// --- SpoofMethods ---
+fn spoofableMethod(s: str) -> Option<HttpMethod> {
+  if (text.eqIgnoreAsciiCase(s, "PUT")) return .Some(HttpMethod.Put)
+  if (text.eqIgnoreAsciiCase(s, "PATCH")) return .Some(HttpMethod.Patch)
+  if (text.eqIgnoreAsciiCase(s, "DELETE")) return .Some(HttpMethod.Delete)
+  return .None
+}
+
+fn spoofMethodsCall(rawCtx: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  _ = rawCtx
+  _ = ctx
+  if (req.method == HttpMethod.Post) {
+    var chosen: Option<HttpMethod> = .None
+    match req.header("x-http-method-override") {
+      .Some(hdr) => {
+        chosen = spoofableMethod(hdr)
+      },
+      .None => {
+        var isFormWithinLimit = false
+        if (req.bodyKind() == BodyKind.Form) {
+          match req.maxBody {
+            .None => { isFormWithinLimit = true },
+            .Some(max) => {
+              match req.header("content-length") {
+                .Some(cl) => {
+                  match text.parseUsize(cl) {
+                    .Some(n) => { isFormWithinLimit = (n <= max) },
+                    .None => {},
+                  }
+                },
+                .None => {},
+              }
+            },
+          }
+        }
+        if (isFormWithinLimit) {
+          _ = try req.loadInput()
+          match try req.topLevelString("_method") {
+            .Some(m) => { chosen = spoofableMethod(m.asStr()) },
+            .None => {},
+          }
+        }
+        match chosen {
+          .Some(_) => {},
+          .None => {
+            match req.queryParam("_method") {
+              .Some(qm) => { chosen = spoofableMethod(qm) },
+              .None => {},
+            }
+          },
+        }
+      },
+    }
+    match chosen {
+      .Some(m) => { _ = try req.setMethod(m) },
+      .None => {},
+    }
+  }
+  return next.run(req)
+}
+
+pub fn spoofMethodsMiddleware() -> MiddlewareEntry {
+  return makeNoCtxEntry("SpoofMethods", spoofMethodsCall)
+}
+
+// --- LimitBody ---
+pub struct LimitBodyCfg {
+  pub maxBytes: Option<usize>,
+}
+
+unsafe impl Send for LimitBodyCfg {}
+unsafe impl Sync for LimitBodyCfg {}
+
+fn limitBodyCall(rawCtx: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  var maxOpt: Option<usize> = .Some(DEFAULT_MAX_BODY_BYTES)
+  if (rawCtx != nullptr) {
+    var cfg = unsafe { @cast<*const LimitBodyCfg>(rawCtx) }
+    maxOpt = unsafe { (*cfg).maxBytes }
+  }
+  req.maxBody = maxOpt
+  match maxOpt {
+    .Some(max) => {
+      if (req.body.len() > max) {
+        return .Err(Error.fromKind(req.alloc, AppError.PayloadTooLarge, "The request body is too large."))
+      }
+      match req.header("content-length") {
+        .Some(cl) => {
+          match text.parseUsize(cl) {
+            .Some(n) => {
+              if (n > max) {
+                return .Err(Error.fromKind(req.alloc, AppError.PayloadTooLarge, "The request body is too large."))
+              }
+            },
+            .None => {},
+          }
+        },
+        .None => {},
+      }
+    },
+    .None => {},
+  }
+  return next.run(req)
+}
+
+fn dropLimitBodyCfg(p: *void, a: AllocRef) {
+  var mutA = a
+  unsafe { destroy<LimitBodyCfg>(&mut mutA, @cast<*LimitBodyCfg>(p)) }
+}
+
+pub fn limitBodyMiddleware(a: AllocRef, maxBytes: Option<usize>) -> Result<MiddlewareWithDrop, Error> {
+  var cfg: LimitBodyCfg = { .maxBytes = maxBytes }
+  var mutA = a
+  var ptr = match createInit<LimitBodyCfg>(&mut mutA, cfg) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) },
+  }
+  var entry: MiddlewareEntry = { .name = "LimitBody", .ctx = @cast<*const void>(ptr), .call = limitBodyCall }
+  var slot: ExtSlot = { .ptr = @cast<*void>(ptr), .dropFn = dropLimitBodyCfg, .alloc = a }
+  var res: MiddlewareWithDrop = { .entry = entry, .slot = slot }
+  return .Ok(res)
+}
+
+// --- TrimStrings ---
+fn buildTrimExcept(a: AllocRef, extra: &[str]) -> Result<Vec<ByteBuf>, Error> {
+  var out = Vec<ByteBuf>.new(a)
+  for (var i: usize = 0; i < 3; i++) {
+    var b = try copyBuf(a, PASSWORD_FIELDS[i])
+    if let .Err(_) = out.push(b) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+  }
+  for (var i: usize = 0; i < extra.len; i++) {
+    var b = try copyBuf(a, extra[i])
+    if let .Err(_) = out.push(b) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+  }
+  return .Ok(out)
+}
+
+fn trimStringsCall(rawCtx: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  // Fast skip when no query/body/loaded input exists (matching upstream defer_transform).
+  if (req.query.len() == 0 && req.body.len() == 0 && !req.bodyLoaded) {
+    return next.run(req)
+  }
+  var except = Vec<ByteBuf>.new(req.alloc)
+  if (rawCtx != nullptr) {
+    var cfg = unsafe { @cast<*const Vec<ByteBuf>>(rawCtx) }
+    var slice = unsafe { (*cfg).asSlice() }
+    for (var i: usize = 0; i < slice.len; i++) {
+      var b = try copyBuf(req.alloc, slice[i].asStr())
+      if let .Err(_) = except.push(b) { return .Err(Error.fromKind(req.alloc, AppError.OutOfMemory, "out of memory")) }
+    }
+  } else {
+    var empty: [0]str = {}
+    except = try buildTrimExcept(req.alloc, empty[..0])
+  }
+  _ = try req.addTransform(InputTransform.trim(req.alloc, except))
+  return next.run(req)
+}
+
+pub fn trimStringsMiddleware() -> MiddlewareEntry {
+  return makeNoCtxEntry("TrimStrings", trimStringsCall)
+}
+
+fn dropBufVec(p: *void, a: AllocRef) {
+  var mutA = a
+  unsafe { destroy<Vec<ByteBuf>>(&mut mutA, @cast<*Vec<ByteBuf>>(p)) }
+}
+
+pub fn trimStringsExceptMiddleware(a: AllocRef, extra: &[str]) -> Result<MiddlewareWithDrop, Error> {
+  var list = try buildTrimExcept(a, extra)
+  var mutA = a
+  var ptr = match createInit<Vec<ByteBuf>>(&mut mutA, list) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) },
+  }
+  var entry: MiddlewareEntry = { .name = "TrimStrings", .ctx = @cast<*const void>(ptr), .call = trimStringsCall }
+  var slot: ExtSlot = { .ptr = @cast<*void>(ptr), .dropFn = dropBufVec, .alloc = a }
+  var res: MiddlewareWithDrop = { .entry = entry, .slot = slot }
+  return .Ok(res)
+}
+
+// --- ConvertEmptyStringsToNull ---
+fn convertEmptyToNullCall(rawCtx: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  if (req.query.len() == 0 && req.body.len() == 0 && !req.bodyLoaded) {
+    return next.run(req)
+  }
+  var except = Vec<ByteBuf>.new(req.alloc)
+  if (rawCtx != nullptr) {
+    var cfg = unsafe { @cast<*const Vec<ByteBuf>>(rawCtx) }
+    var slice = unsafe { (*cfg).asSlice() }
+    for (var i: usize = 0; i < slice.len; i++) {
+      var b = try copyBuf(req.alloc, slice[i].asStr())
+      if let .Err(_) = except.push(b) { return .Err(Error.fromKind(req.alloc, AppError.OutOfMemory, "out of memory")) }
+    }
+  }
+  _ = try req.addTransform(InputTransform.emptyToNull(req.alloc, except))
+  return next.run(req)
+}
+
+pub fn convertEmptyStringsToNullMiddleware() -> MiddlewareEntry {
+  return makeNoCtxEntry("ConvertEmptyStringsToNull", convertEmptyToNullCall)
+}
+
+pub fn convertEmptyStringsExceptMiddleware(a: AllocRef, extra: &[str]) -> Result<MiddlewareWithDrop, Error> {
+  var list = Vec<ByteBuf>.new(a)
+  for (var i: usize = 0; i < extra.len; i++) {
+    var b = try copyBuf(a, extra[i])
+    if let .Err(_) = list.push(b) { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) }
+  }
+  var mutA = a
+  var ptr = match createInit<Vec<ByteBuf>>(&mut mutA, list) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) },
+  }
+  var entry: MiddlewareEntry = {
+    .name = "ConvertEmptyStringsToNull", .ctx = @cast<*const void>(ptr), .call = convertEmptyToNullCall
+  }
+  var slot: ExtSlot = { .ptr = @cast<*void>(ptr), .dropFn = dropBufVec, .alloc = a }
+  var res: MiddlewareWithDrop = { .entry = entry, .slot = slot }
+  return .Ok(res)
+}
+
+// --- Throttle ---
+pub owned struct ThrottleCfg {
+  pub limiter: Arc<RateLimiter>,
+  pub maxAttempts: u32,
+  pub windowSecs: u64,
+  pub bucket: ByteBuf,
+}
+
+unsafe impl Send for ThrottleCfg {}
+unsafe impl Sync for ThrottleCfg {}
+
+fn throttleCall(rawCtx: *const void, req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  var cfg = unsafe { @cast<*const ThrottleCfg>(rawCtx) }
+  var maxAttempts = unsafe { (*cfg).maxAttempts }
+  var windowSecs = unsafe { (*cfg).windowSecs }
+  var bucket = unsafe { (*cfg).bucket.asStr() }
+
+  var key = ByteBuf.new(req.alloc)
+  _ = key.pushStr("throttle")
+  if (bucket.len > 0) {
+    _ = key.pushStr("|bucket:\"")
+    _ = key.pushStr(bucket)
+    _ = key.push('"')
+  } else {
+    _ = key.push(':')
+    _ = key.pushU64(@cast<u64>(maxAttempts))
+    _ = key.push('/')
+    _ = key.pushU64(windowSecs)
+  }
+  match req.authUserId {
+    .Some(uid) => {
+      _ = key.pushStr("|user:")
+      _ = key.pushI64(uid)
+    },
+    .None => {
+      _ = key.pushStr("|ip:")
+      _ = key.pushStr(req.clientIp.asStr())
+    },
+  }
+  _ = key.pushStr("|per:")
+  _ = key.pushU64(windowSecs)
+
+  var rl: RateLimitResult = unsafe {
+    (*cfg).limiter.get().hit(key.asStr(), maxAttempts, windowSecs, ctx.nowSecs)
+  }
+  var limitBuf = ByteBuf.new(req.alloc)
+  _ = limitBuf.pushU64(@cast<u64>(rl.limit))
+
+  if (!rl.allowed) {
+    var retrySecs = rl.retryAfterSecs > 0 ? rl.retryAfterSecs : 1
+    var resetSecs = ctx.nowSecs + retrySecs
+    var err = Error.fromKind(req.alloc, AppError.TooManyRequests, "Too Many Attempts.")
+    err.retryAfter = retrySecs
+    var res = try Response.fromErrorForRequest(req.alloc, &err, req)
+    var resetBuf = ByteBuf.new(req.alloc)
+    _ = resetBuf.pushU64(resetSecs)
+    _ = try res.setHeader("x-ratelimit-limit", limitBuf.asStr())
+    _ = try res.setHeader("x-ratelimit-remaining", "0")
+    _ = try res.setHeader("x-ratelimit-reset", resetBuf.asStr())
+    return .Ok(res)
+  }
+
+  var res = try next.run(req)
+  var remBuf = ByteBuf.new(req.alloc)
+  _ = remBuf.pushU64(@cast<u64>(rl.remaining))
+  var shouldSet = true
+  match res.header("x-ratelimit-remaining") {
+    .Some(existing) => {
+      match text.parseU64(existing) {
+        .Some(n) => {
+          if (n <= @cast<u64>(rl.remaining)) shouldSet = false
+        },
+        .None => {},
+      }
+    },
+    .None => {},
+  }
+  if (shouldSet) {
+    _ = try res.setHeader("x-ratelimit-limit", limitBuf.asStr())
+    _ = try res.setHeader("x-ratelimit-remaining", remBuf.asStr())
+  }
+  return .Ok(res)
+}
+
+fn dropThrottleCfg(p: *void, a: AllocRef) {
+  var mutA = a
+  unsafe { destroy<ThrottleCfg>(&mut mutA, @cast<*ThrottleCfg>(p)) }
+}
+
+pub fn throttleMiddleware(
+  a: AllocRef,
+  limiter: Arc<RateLimiter>,
+  maxAttempts: u32,
+  windowSecs: u64,
+  bucket: str,
+) -> Result<MiddlewareWithDrop, Error> {
+  var bBuf = try copyBuf(a, bucket)
+  var cfg: ThrottleCfg = {
+    .limiter = limiter,
+    .maxAttempts = maxAttempts,
+    .windowSecs = windowSecs,
+    .bucket = bBuf,
+  }
+  var mutA = a
+  var ptr = match createInit<ThrottleCfg>(&mut mutA, cfg) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) },
+  }
+  var entry: MiddlewareEntry = { .name = "Throttle", .ctx = @cast<*const void>(ptr), .call = throttleCall }
+  var slot: ExtSlot = { .ptr = @cast<*void>(ptr), .dropFn = dropThrottleCfg, .alloc = a }
+  var res: MiddlewareWithDrop = { .entry = entry, .slot = slot }
+  return .Ok(res)
+}

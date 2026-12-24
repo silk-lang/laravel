@@ -1,0 +1,6 @@
+[package]
+name = "journal"
+source = "src"
+
+[dependencies]
+laravel = { path = ".." }

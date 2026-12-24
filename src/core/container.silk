@@ -1,0 +1,96 @@
+// Type-erased Send+Sync service container so core stays acyclic with higher layers.
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.layout { AllocError }
+import std.sync.arc { Arc }
+import std.time { unixNowSecs }
+import core.config { Config }
+import core.crypt { Encrypter }
+import core.str { StrMap }
+
+pub struct ServiceSlot {
+  pub ptr: *void,
+  pub dropFn: *fn(*void, AllocRef),
+}
+
+unsafe impl Send for ServiceSlot {}
+unsafe impl Sync for ServiceSlot {}
+
+pub owned struct Container {
+  pub syncAlloc: SyncAllocRef,
+  pub config: Arc<Config>,
+  pub encrypter: Arc<Encrypter>,
+  pub fixedUnixSecs: Option<u64>,
+  services: StrMap<ServiceSlot>,
+}
+
+unsafe impl Send for Container {}
+unsafe impl Sync for Container {}
+
+impl Drop for Container {
+  fn drop(self: &mut Self) {
+    var a = self.syncAlloc.asAllocRef()
+    for (var i: usize = 0; i < self.services.len(); i++) {
+      match self.services.valAt(i) {
+        .Some(slot) => {
+          if (slot.ptr != nullptr) {
+            (slot.dropFn)(slot.ptr, a)
+          }
+        },
+        .None => {},
+      }
+    }
+    self.services.clear()
+  }
+}
+
+impl Container {
+  pub fn new(syncAlloc: SyncAllocRef, config: Arc<Config>, encrypter: Arc<Encrypter>) -> Container {
+    return Container {
+      .syncAlloc = syncAlloc,
+      .config = config,
+      .encrypter = encrypter,
+      .fixedUnixSecs = .None,
+      .services = StrMap<ServiceSlot>.new(syncAlloc.asAllocRef()),
+    }
+  }
+
+  pub fn setFixedTime(self: &mut Self, unixSecs: u64) {
+    self.fixedUnixSecs = .Some(unixSecs)
+  }
+
+  pub fn clearFixedTime(self: &mut Self) {
+    self.fixedUnixSecs = .None
+  }
+
+  pub fn nowSecs(self: &Self) -> u64 {
+    return match self.fixedUnixSecs {
+      .Some(ts) => ts,
+      .None => unixNowSecs(),
+    }
+  }
+
+  pub fn syncAllocRef(self: &Self) -> SyncAllocRef {
+    return self.syncAlloc
+  }
+
+  pub fn registerService(self: &mut Self, key: str, ptr: *void, dropFn: *fn(*void, AllocRef)) -> Result<bool, AllocError> {
+    var slot = ServiceSlot { .ptr = ptr, .dropFn = dropFn }
+    var oldOpt = try self.services.insert(key, slot)
+    match oldOpt {
+      .Some(old) => {
+        if (old.ptr != nullptr) {
+          (old.dropFn)(old.ptr, self.syncAlloc.asAllocRef())
+        }
+      },
+      .None => {},
+    }
+    return .Ok(true)
+  }
+
+  pub fn servicePtr(self: &Self, key: str) -> Option<*void> {
+    return match self.services.get(key) {
+      .Some(slot) => .Some(slot.ptr),
+      .None => .None,
+    }
+  }
+}

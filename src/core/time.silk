@@ -1,0 +1,37 @@
+// Timestamps as the database stores them.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.time.civil { Date, formatDate }
+import core.error { Error }
+test import std.testing { expectStrEqual, testAlloc }
+
+/// `2026-01-31 08:05:09`, in UTC.
+pub fn timestamp(a: AllocRef, unixSecs: u64) -> Result<ByteBuf, Error> {
+  var text: [19]u8 = {}
+  var written: usize = 0
+  if (unixSecs <= 253402300799) {
+    if let .Ok(date) = Date.fromEpochDay(@cast<i64>(unixSecs / 86400)) {
+      if let .Ok(n) = formatDate(date, text[..10]) { written = n }
+    }
+  }
+  if (written != 10) return .Err(Error.internal(a, "the time is out of range"))
+  var rest = unixSecs % 86400
+  var parts: [3]u64 = { rest / 3600, rest / 60 % 60, rest % 60 }
+  for (var i: usize = 0; i < 3; i++) {
+    text[10 + i * 3] = i == 0 ? ' ' : ':'
+    text[11 + i * 3] = @cast<u8>('0' + parts[i] / 10)
+    text[12 + i * 3] = @cast<u8>('0' + parts[i] % 10)
+  }
+  return match ByteBuf.fromSlice(a, text[..]) {
+    .Ok(b) => .Ok(b),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+test "timestamps" ! Error {
+  var a = testAlloc()
+  var epoch = try timestamp(a, 0)
+  expectStrEqual(epoch.asStr(), "1970-01-01 00:00:00")
+  var leap = try timestamp(a, 1709251199)
+  expectStrEqual(leap.asStr(), "2024-02-29 23:59:59")
+}

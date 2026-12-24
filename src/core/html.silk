@@ -1,0 +1,40 @@
+// HTML escaping matching upstream crates/core/src/html.rs (does NOT escape '/').
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub fn escapeInto(text: str, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  var start: usize = 0
+  for (var i: usize = 0; i < text.len; i++) {
+    var c = text[i]
+    var entity: str = ""
+    if (c == '&') {
+      entity = "&amp;"
+    } else if (c == '<') {
+      entity = "&lt;"
+    } else if (c == '>') {
+      entity = "&gt;"
+    } else if (c == '"') {
+      entity = "&quot;"
+    } else if (c == '\'') {
+      entity = "&#039;"
+    } else {
+      continue
+    }
+    if (i > start) {
+      try out.pushBytes(text[start..i])
+    }
+    try out.pushStr(entity)
+    start = i + 1
+  }
+  if (start < text.len) {
+    try out.pushBytes(text[start..])
+  }
+  return .Ok(true)
+}
+
+pub fn escape(a: AllocRef, text: str) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.withCapacity(a, text.len)
+  try escapeInto(text, &mut out)
+  return .Ok(out)
+}

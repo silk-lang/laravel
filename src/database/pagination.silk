@@ -1,0 +1,516 @@
+// LengthAwarePaginator matching upstream laravel-rust-framework pagination/mod.rs JSON format.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.schema.json { JsonBufWriter, bufWriteStr, bufWriteByte }
+import std.text
+import core.error { Error, AppError }
+import core.json { JDoc }
+import core.str { StrPair }
+import database.sqlite { Connection, DbValue, Row }
+import database.builder { QueryBuilder }
+
+const MAX_PAGE: u64 = 4294967295
+const MAX_OFFSET: u64 = 9223372036854775807
+const HEX_UPPER: str = "0123456789ABCDEF"
+
+fn pgOom(a: AllocRef) -> Error {
+  return Error.fromKind(a, AppError.OutOfMemory, "paginator out of memory")
+}
+
+fn pgErr(a: AllocRef, msg: str) -> Error {
+  return Error.fromKind(a, AppError.Db, msg)
+}
+
+fn pushStrOk(a: AllocRef, buf: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  return match buf.pushStr(s) {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(pgOom(a)),
+  }
+}
+
+fn pushByteOk(a: AllocRef, buf: &mut ByteBuf, b: u8) -> Result<bool, Error> {
+  return match buf.push(b) {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(pgOom(a)),
+  }
+}
+
+fn isUnreserved(ch: u8) -> bool {
+  if (ch >= 'A' && ch <= 'Z') return true
+  if (ch >= 'a' && ch <= 'z') return true
+  if (ch >= '0' && ch <= '9') return true
+  return ch == '-' || ch == '_' || ch == '.' || ch == '~'
+}
+
+fn pushQueryComponent(a: AllocRef, out: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  var i: usize = 0
+  while (i < s.len) {
+    var ch = s[i]
+    if (isUnreserved(ch)) {
+      try pushByteOk(a, out, ch)
+    } else {
+      try pushByteOk(a, out, '%')
+      try pushByteOk(a, out, HEX_UPPER[@cast<usize>(ch >> 4)])
+      try pushByteOk(a, out, HEX_UPPER[@cast<usize>(ch & 0x0F)])
+    }
+    i = i + 1
+  }
+  return .Ok(true)
+}
+
+fn clampPage(page: u64) -> u64 {
+  if (page < 1) return 1
+  if (page > MAX_PAGE) return MAX_PAGE
+  return page
+}
+
+fn divCeil(num: u64, den: u64) -> u64 {
+  if (num == 0) return 0
+  return ((num - 1) / den) + 1
+}
+
+pub fn rowIntoJDocObject(a: AllocRef, doc: &mut JDoc, row: &Row) -> Result<u32, Error> {
+  var obj = match doc.object() {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  var i: usize = 0
+  while (i < row.cols.len()) {
+    var col = row.cols.at(i).asStr()
+    var val = row.vals.at(i)
+    var nodeRes: Result<u32, AllocError> = match val {
+      .Null => doc.nullVal(),
+      .Int(n) => doc.intVal(*n),
+      .Float(f) => doc.floatVal(*f),
+      .Text(b) => doc.strVal(b.asStr()),
+      .Blob(b) => doc.strVal(b.asStr()),
+    }
+    var nodeId = match nodeRes {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    match doc.objSet(obj, col, nodeId) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    i = i + 1
+  }
+  return .Ok(obj)
+}
+
+pub fn rowToJDoc(a: AllocRef, row: &Row) -> Result<JDoc, Error> {
+  var doc = JDoc.new(a)
+  var obj = try rowIntoJDocObject(a, &mut doc, row)
+  doc.setRoot(obj)
+  return .Ok(doc)
+}
+
+pub fn rowsToJDoc(a: AllocRef, rows: &[Row]) -> Result<JDoc, Error> {
+  var doc = JDoc.new(a)
+  var arr = match doc.array() {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  var i: usize = 0
+  while (i < rows.len) {
+    var obj = try rowIntoJDocObject(a, &mut doc, &rows[i])
+    match doc.arrPush(arr, obj) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    i = i + 1
+  }
+  doc.setRoot(arr)
+  return .Ok(doc)
+}
+
+struct PageWindow {
+  pub start: u64,
+  pub end: u64,
+}
+
+pub owned struct Paginator {
+  _alloc: AllocRef,
+  pub data: JDoc,
+  pub currentPage: u64,
+  pub lastPage: u64,
+  pub perPage: u64,
+  pub total: u64,
+  pub from: Option<u64>,
+  pub to: Option<u64>,
+  pub path: ByteBuf,
+  pub pageName: ByteBuf,
+  pub query: Vec<StrPair>,
+  pub onEachSide: u64,
+}
+
+impl Paginator {
+  pub fn new(
+    a: AllocRef,
+    data: JDoc,
+    itemCount: usize,
+    total: u64,
+    perPage: u64,
+    currentPage: u64,
+    path: str,
+  ) -> Result<Paginator, Error> {
+    var pp: u64 = perPage < 1 ? 1 : perPage
+    var cur = clampPage(currentPage)
+    var last = divCeil(total, pp)
+    if (last < 1) last = 1
+
+    var fromOpt: Option<u64> = .None
+    var toOpt: Option<u64> = .None
+    if (itemCount > 0) {
+      var off = (cur - 1) * pp
+      var fromVal = off + 1
+      fromOpt = .Some(fromVal)
+      toOpt = .Some(fromVal + @cast<u64>(itemCount) - 1)
+    }
+
+    var pathBuf = match ByteBuf.fromStr(a, path) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(pgOom(a)) },
+    }
+    var pageNameBuf = match ByteBuf.fromStr(a, "page") {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(pgOom(a)) },
+    }
+
+    return .Ok(Paginator {
+      ._alloc = a,
+      .data = data,
+      .currentPage = cur,
+      .lastPage = last,
+      .perPage = pp,
+      .total = total,
+      .from = fromOpt,
+      .to = toOpt,
+      .path = pathBuf,
+      .pageName = pageNameBuf,
+      .query = Vec<StrPair>.new(a),
+      .onEachSide = 3,
+    })
+  }
+
+  pub fn hasMorePages(self: &Self) -> bool {
+    return self.currentPage < self.lastPage
+  }
+
+  pub fn setOnEachSide(self: &mut Self, count: u64) {
+    self.onEachSide = count
+  }
+
+  pub fn appends(self: &mut Self, pairs: &[StrPair]) -> Result<bool, Error> {
+    var pName = self.pageName.asStr()
+    var i: usize = 0
+    while (i < pairs.len) {
+      var k = pairs[i].key.asStr()
+      if (!text.eq(k, pName)) {
+        var kc = match ByteBuf.fromStr(self._alloc, k) {
+          .Ok(b) => b,
+          .Err(_) => { return .Err(pgOom(self._alloc)) },
+        }
+        var vc = match ByteBuf.fromStr(self._alloc, pairs[i].val.asStr()) {
+          .Ok(b) => b,
+          .Err(_) => { return .Err(pgOom(self._alloc)) },
+        }
+        var pair: StrPair = { .key = kc, .val = vc }
+        match self.query.push(pair) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(pgOom(self._alloc)) },
+        }
+      }
+      i = i + 1
+    }
+    return .Ok(true)
+  }
+
+  pub fn urlForPage(self: &Self, a: AllocRef, page: u64) -> Result<ByteBuf, Error> {
+    var p = page < 1 ? 1 : page
+    var rawPath = self.path.asStr()
+    var fragStart: usize = match text.findByte(rawPath, '#', 0) {
+      .Some(pos) => pos,
+      .None => rawPath.len,
+    }
+    var base = rawPath[0..fragStart]
+    var frag = rawPath[fragStart..rawPath.len]
+    var out = ByteBuf.new(a)
+    try pushStrOk(a, &mut out, base)
+    var sep: u8 = match text.findByte(base, '?', 0) {
+      .Some(_) => '&',
+      .None => '?',
+    }
+    var i: usize = 0
+    while (i < self.query.len()) {
+      try pushByteOk(a, &mut out, sep)
+      try pushQueryComponent(a, &mut out, self.query.at(i).key.asStr())
+      try pushByteOk(a, &mut out, '=')
+      try pushQueryComponent(a, &mut out, self.query.at(i).val.asStr())
+      sep = '&'
+      i = i + 1
+    }
+    try pushByteOk(a, &mut out, sep)
+    try pushQueryComponent(a, &mut out, self.pageName.asStr())
+    try pushByteOk(a, &mut out, '=')
+    match out.pushU64(p) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(pgOom(a)) },
+    }
+    try pushStrOk(a, &mut out, frag)
+    return .Ok(out)
+  }
+
+  pub fn previousPageUrl(self: &Self, a: AllocRef) -> Result<Option<ByteBuf>, Error> {
+    if (self.currentPage <= 1) return .Ok(.None)
+    var u = try self.urlForPage(a, self.currentPage - 1)
+    return .Ok(.Some(u))
+  }
+
+  pub fn nextPageUrl(self: &Self, a: AllocRef) -> Result<Option<ByteBuf>, Error> {
+    if (!self.hasMorePages()) return .Ok(.None)
+    var u = try self.urlForPage(a, self.currentPage + 1)
+    return .Ok(.Some(u))
+  }
+
+  fn computeWindows(self: &Self, a: AllocRef) -> Result<Vec<PageWindow>, Error> {
+    var wins = Vec<PageWindow>.new(a)
+    var cur = self.currentPage
+    var last = self.lastPage
+    var side = self.onEachSide
+    if (last < side * 2 + 8) {
+      match wins.push(PageWindow { .start = 1, .end = last }) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(pgOom(a)) },
+      }
+      return .Ok(wins)
+    }
+    var window = side + 4
+    if (cur <= window) {
+      match wins.push(PageWindow { .start = 1, .end = window + side }) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(pgOom(a)) },
+      }
+      match wins.push(PageWindow { .start = last - 1, .end = last }) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(pgOom(a)) },
+      }
+    } else if (cur > last - window) {
+      match wins.push(PageWindow { .start = 1, .end = 2 }) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(pgOom(a)) },
+      }
+      match wins.push(PageWindow { .start = last + 1 - (window + side), .end = last }) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(pgOom(a)) },
+      }
+    } else {
+      match wins.push(PageWindow { .start = 1, .end = 2 }) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(pgOom(a)) },
+      }
+      match wins.push(PageWindow { .start = cur - side, .end = cur + side }) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(pgOom(a)) },
+      }
+      match wins.push(PageWindow { .start = last - 1, .end = last }) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(pgOom(a)) },
+      }
+    }
+    return .Ok(wins)
+  }
+
+  // Serializes exact alphabetical keys matching upstream laravel-rust-framework Paginator.
+  pub fn toJson(self: &Self, a: AllocRef) -> Result<ByteBuf, Error> {
+    var out = ByteBuf.new(a)
+    var w = JsonBufWriter.new(&mut out)
+    var res = self.writeJson(&mut w, a)
+    match res {
+      .Ok(_) => { return .Ok(out) },
+      .Err(e) => { return .Err(e) },
+    }
+  }
+
+  fn writeOptStr(w: &mut JsonBufWriter, a: AllocRef, opt: &Option<ByteBuf>) -> Result<bool, Error> {
+    match opt {
+      .Some(b) => {
+        return match w.strVal(b.asStr()) { .Ok(v) => .Ok(v), .Err(_) => .Err(pgErr(a, "json write failed")) }
+      },
+      .None => {
+        return match w.nullVal() { .Ok(v) => .Ok(v), .Err(_) => .Err(pgErr(a, "json write failed")) }
+      },
+    }
+  }
+
+  fn writeOptU64(w: &mut JsonBufWriter, a: AllocRef, opt: Option<u64>) -> Result<bool, Error> {
+    match opt {
+      .Some(n) => {
+        return match w.u64Val(n) { .Ok(v) => .Ok(v), .Err(_) => .Err(pgErr(a, "json write failed")) }
+      },
+      .None => {
+        return match w.nullVal() { .Ok(v) => .Ok(v), .Err(_) => .Err(pgErr(a, "json write failed")) }
+      },
+    }
+  }
+
+  fn writePageLink(
+    w: &mut JsonBufWriter,
+    a: AllocRef,
+    urlOpt: &Option<ByteBuf>,
+    label: str,
+    pageOpt: Option<u64>,
+    active: bool,
+  ) -> Result<bool, Error> {
+    match w.beginObj() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("url") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    try Paginator.writeOptStr(w, a, urlOpt)
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("label") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.strVal(label) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("page") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    try Paginator.writeOptU64(w, a, pageOpt)
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("active") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.boolVal(active) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    return match w.endObj() { .Ok(v) => .Ok(v), .Err(_) => .Err(pgErr(a, "json write failed")) }
+  }
+
+  fn writeGapLink(w: &mut JsonBufWriter, a: AllocRef) -> Result<bool, Error> {
+    return match bufWriteStr(w, "{\"url\":null,\"label\":\"...\",\"active\":false}") {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(pgErr(a, "json write failed")),
+    }
+  }
+
+  fn writeJson(self: &Self, w: &mut JsonBufWriter, a: AllocRef) -> Result<bool, Error> {
+    var firstUrl = try self.urlForPage(a, 1)
+    var lastUrl = try self.urlForPage(a, self.lastPage)
+    var prevUrl = try self.previousPageUrl(a)
+    var nextUrl = try self.nextPageUrl(a)
+    var wins = try self.computeWindows(a)
+
+    // 1. current_page
+    match w.beginObj() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("current_page") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.u64Val(self.currentPage) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+
+    // 2. data
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("data") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    try self.data.writeTo(self.data.rootId(), w)
+
+    // 3. first_page_url
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("first_page_url") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.strVal(firstUrl.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+
+    // 4. from
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("from") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    try Paginator.writeOptU64(w, a, self.from)
+
+    // 5. last_page
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("last_page") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.u64Val(self.lastPage) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+
+    // 6. last_page_url
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("last_page_url") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.strVal(lastUrl.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+
+    // 7. links
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("links") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.beginArr() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    var prevPageOpt: Option<u64> = self.currentPage > 1 ? .Some(self.currentPage - 1) : .None
+    try Paginator.writePageLink(w, a, &prevUrl, "&laquo; Previous", prevPageOpt, false)
+    var wi: usize = 0
+    while (wi < wins.len()) {
+      if (wi > 0) {
+        match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+        try Paginator.writeGapLink(w, a)
+      }
+      var win = wins.at(wi)
+      var pg = win.start
+      while (pg <= win.end) {
+        match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+        var pgUrl = try self.urlForPage(a, pg)
+        var labelBuf = ByteBuf.new(a)
+        match labelBuf.pushU64(pg) { .Ok(_) => {}, .Err(_) => { return .Err(pgOom(a)) } }
+        var pgUrlOpt: Option<ByteBuf> = .Some(pgUrl)
+        try Paginator.writePageLink(w, a, &pgUrlOpt, labelBuf.asStr(), .Some(pg), pg == self.currentPage)
+        pg = pg + 1
+      }
+      wi = wi + 1
+    }
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    var nextPageOpt: Option<u64> = self.hasMorePages() ? .Some(self.currentPage + 1) : .None
+    try Paginator.writePageLink(w, a, &nextUrl, "Next &raquo;", nextPageOpt, false)
+    match w.endArr() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+
+    // 8. next_page_url
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("next_page_url") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    try Paginator.writeOptStr(w, a, &nextUrl)
+
+    // 9. path
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("path") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.strVal(self.path.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+
+    // 10. per_page
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("per_page") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.u64Val(self.perPage) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+
+    // 11. prev_page_url
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("prev_page_url") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    try Paginator.writeOptStr(w, a, &prevUrl)
+
+    // 12. to
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("to") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    try Paginator.writeOptU64(w, a, self.to)
+
+    // 13. total
+    match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.key("total") { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+    match w.u64Val(self.total) { .Ok(_) => {}, .Err(_) => { return .Err(pgErr(a, "json write failed")) } }
+
+    return match w.endObj() { .Ok(v) => .Ok(v), .Err(_) => .Err(pgErr(a, "json write failed")) }
+  }
+}
+
+pub fn paginate(
+  a: AllocRef,
+  qb: &QueryBuilder,
+  conn: &mut Connection,
+  baseUrl: str,
+  page: u64,
+  perPage: u64,
+) -> Result<Paginator, Error> {
+  var pp: u64 = perPage < 1 ? 1 : perPage
+  var cur = clampPage(page)
+  var total = try qb.count(a, conn)
+  var off: u64 = (cur - 1) * pp
+  if (total == 0 || off > MAX_OFFSET) {
+    var emptyDoc = JDoc.new(a)
+    var arr = match emptyDoc.array() {
+      .Ok(v) => v,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    emptyDoc.setRoot(arr)
+    return Paginator.new(a, emptyDoc, 0, total, pp, cur, baseUrl)
+  }
+  var compiled = try qb.compileSelectWithLimitOffset(a, pp, off)
+  var rows = try conn.query(a, compiled.sql.asStr(), compiled.bindings.asSlice())
+  var count = rows.len()
+  var dataDoc = try rowsToJDoc(a, rows.asSlice())
+  return Paginator.new(a, dataDoc, count, total, pp, cur, baseUrl)
+}

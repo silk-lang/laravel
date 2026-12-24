@@ -1,0 +1,31 @@
+<article>
+  <h1>{{ article.title }}</h1>
+  <p class="meta">{{ article.author }}, {{ article.tag }}</p>
+  <p>{{ article.body }}</p>
+</article>
+
+<section id="comments">
+  <h2>Comments</h2>
+  {% if status %}<p class="status" role="status">{{ status }}</p>{% endif %}
+  {% for comment in comments %}
+  <div class="comment">
+    <p class="meta">{{ comment.author }}</p>
+    <p>{{ comment.body }}</p>
+  </div>
+  {% else %}
+  <p>No comments yet.</p>
+  {% endfor %}
+
+  <form method="post" action="/articles/{{ article.slug }}/comments">
+    {{ csrf_field() }}
+    <label>Name
+      <input name="author" autocomplete="name" value="{{ old.author | default("") }}" required maxlength="60">
+      {% if errors.author %}<span class="error">{{ errors.author }}</span>{% endif %}
+    </label>
+    <label>Comment
+      <textarea name="body" rows="4" required maxlength="2000">{{ old.body | default("") }}</textarea>
+      {% if errors.body %}<span class="error">{{ errors.body }}</span>{% endif %}
+    </label>
+    <button>Post comment</button>
+  </form>
+</section>

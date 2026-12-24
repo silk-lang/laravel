@@ -1,0 +1,920 @@
+// Session state, mutex-protected MemoryStore, and StartSession middleware
+// matching upstream laravel-rust-framework/crates/http/src/session/{mod,middleware,store}.rs.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.json { JsonDoc, JsonId }
+import std.mem { replace }
+import std.mem.allocator { AllocRef, SyncAllocRef, createInit, destroy }
+import std.mem.layout { AllocError }
+import std.random { below }
+import std.schema.json { JsonBufWriter, JsonError, bufWriteByte, bufWriteEscapedStr }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+import std.text
+import core.context { Context }
+import core.cookie { Cookie }
+import core.error { AppError, Error }
+import core.str { StrMap }
+import http.pipeline { MiddlewareEntry, Next }
+import http.request { Request }
+import http.response { Response }
+import routing.router { HttpMethod }
+
+pub const SESSION_ID_LENGTH: usize = 40
+pub const SESSION_EXT_KEY: str = "laravel.session"
+pub const TOKEN_KEY: str = "_token"
+pub const PREVIOUS_URL_KEY: str = "_previous.url"
+const FLASH_KEY: str = "_flash"
+// What serde_json reserves for a string.
+const PAYLOAD_CAPACITY: usize = 128
+const BASE62: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+fn cloneBufVec(a: AllocRef, src: &Vec<ByteBuf>) -> Result<Vec<ByteBuf>, Error> {
+  var out = Vec<ByteBuf>.new(a)
+  var items = src.asSlice()
+  for (var i: usize = 0; i < items.len; i++) {
+    var c = match items[i].clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    match out.push(c) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+  }
+  return .Ok(out)
+}
+
+fn writeKeys<'a>(w: &mut JsonBufWriter<'a>, keys: &Vec<ByteBuf>) -> Result<bool, JsonError> {
+  try w.beginArr()
+  var items = keys.asSlice()
+  for (var i: usize = 0; i < items.len; i++) {
+    if (i > 0) { try w.comma() }
+    try bufWriteEscapedStr(w, items[i].asStr())
+  }
+  return w.endArr()
+}
+
+/// The stored payload, as upstream `session::encode` makes it: a JSON object of the attributes and
+/// the flash keys. Dotted keys such as `_previous.url` stay one key here.
+fn encodePayload(
+  a: AllocRef,
+  attributes: &StrMap<ByteBuf>,
+  flashOld: &Vec<ByteBuf>,
+  flashNew: &Vec<ByteBuf>,
+) -> Result<ByteBuf, JsonError> {
+  var out = match ByteBuf.withCapacity(a, PAYLOAD_CAPACITY) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(JsonError.BufferTooSmall) },
+  }
+  var w = JsonBufWriter.new(&mut out)
+  try w.beginObj()
+  for (var i: usize = 0; i < attributes.len(); i++) {
+    if let .Some(e) = attributes.entryAt(i) {
+      try bufWriteEscapedStr(&mut w, e.key.asStr())
+      try bufWriteByte(&mut w, ':')
+      try bufWriteEscapedStr(&mut w, e.val.asStr())
+      try w.comma()
+    }
+  }
+  try bufWriteEscapedStr(&mut w, FLASH_KEY)
+  try bufWriteByte(&mut w, ':')
+  try w.beginObj()
+  try bufWriteEscapedStr(&mut w, "old")
+  try bufWriteByte(&mut w, ':')
+  try writeKeys(&mut w, flashOld)
+  try w.comma()
+  try bufWriteEscapedStr(&mut w, "new")
+  try bufWriteByte(&mut w, ':')
+  try writeKeys(&mut w, flashNew)
+  try w.endObj()
+  try w.endObj()
+  return .Ok(out)
+}
+
+fn readKeys(a: AllocRef, doc: &JsonDoc, flash: JsonId, key: str) -> Result<Vec<ByteBuf>, AllocError> {
+  var out = Vec<ByteBuf>.new(a)
+  if let .Some(list) = doc.get(flash, key) {
+    var items = doc.entries(list)
+    while let .Some(item) = items.next() {
+      if let .Some(s) = doc.asStr(item.val) { try out.push(try ByteBuf.fromStr(a, s)) }
+    }
+  }
+  return .Ok(out)
+}
+
+fn pushUniqueKey(a: AllocRef, vec: &mut Vec<ByteBuf>, key: str) -> Result<bool, Error> {
+  var items = vec.asSlice()
+  for (var i: usize = 0; i < items.len; i++) {
+    if (text.eq(items[i].asStr(), key)) {
+      return .Ok(false)
+    }
+  }
+  var kb = try copyBuf(a, key)
+  match vec.push(kb) {
+    .Ok(_) => { return .Ok(true) },
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+}
+
+fn removeKeyFromVec(vec: &mut Vec<ByteBuf>, key: str) {
+  var i: usize = 0
+  while (i < vec.len()) {
+    if (text.eq(vec.at(i).asStr(), key)) {
+      _ = vec.remove(i)
+    } else {
+      i += 1
+    }
+  }
+}
+
+/// Generates a 40-character cryptographically random ASCII alphanumeric ID/token.
+pub fn generateSessionId(a: AllocRef) -> Result<ByteBuf, Error> {
+  var out = match ByteBuf.withCapacity(a, SESSION_ID_LENGTH) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  for (var i: usize = 0; i < SESSION_ID_LENGTH; i++) {
+    var idx = match below(62u64) {
+      .Ok(n) => @cast<usize>(n),
+      .Err(_) => { return .Err(Error.crypt(a, "couldn't generate random session bytes")) },
+    }
+    match out.push(BASE62[idx]) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+  }
+  return .Ok(out)
+}
+
+/// Returns true iff `id` is exactly 40 ASCII alphanumeric bytes.
+pub fn isValidSessionId(id: str) -> bool {
+  if (id.len != SESSION_ID_LENGTH) {
+    return false
+  }
+  for (var i: usize = 0; i < id.len; i++) {
+    var c = id[i]
+    var ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    if (!ok) {
+      return false
+    }
+  }
+  return true
+}
+
+pub owned struct SavedSession {
+  pub id: ByteBuf,
+  /// The serialized session, which `SessionStore.write` takes.
+  pub payload: ByteBuf,
+  pub writeExisting: bool,
+  pub destroyId: Option<ByteBuf>,
+}
+
+pub owned struct SessionState {
+  _alloc: AllocRef,
+  pub id: ByteBuf,
+  pub token: ByteBuf,
+  pub attributes: StrMap<ByteBuf>,
+  pub flash: StrMap<ByteBuf>,
+  pub flashNew: Vec<ByteBuf>,
+  pub flashOld: Vec<ByteBuf>,
+  pub dirty: bool,
+  pub isNew: bool,
+  pub replacedId: Option<ByteBuf>,
+}
+
+unsafe impl Send for SessionState {}
+
+impl SessionState {
+  pub fn new(sync: SyncAllocRef) -> Result<SessionState, Error> {
+    var a = sync.asAllocRef()
+    var id = try generateSessionId(a)
+    var tok = try generateSessionId(a)
+    var attrs = StrMap<ByteBuf>.new(a)
+    var tokCopy = match tok.clone(a) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    match attrs.insert(TOKEN_KEY, tokCopy) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+    return .Ok(SessionState {
+      ._alloc = a,
+      .id = id,
+      .token = tok,
+      .attributes = attrs,
+      .flash = StrMap<ByteBuf>.new(a),
+      .flashNew = Vec<ByteBuf>.new(a),
+      .flashOld = Vec<ByteBuf>.new(a),
+      .dirty = true,
+      .isNew = true,
+      .replacedId = .None,
+    })
+  }
+
+  /// The session `id` with what `payload` holds. One that cannot be read is an empty session, and
+  /// one without a token gets a new one, as upstream `middleware::decode` and `Session::start` do.
+  fn fromPayload(sync: SyncAllocRef, id: str, payload: str) -> Result<SessionState, Error> {
+    var a = sync.asAllocRef()
+    var state = SessionState {
+      ._alloc = a,
+      .id = try copyBuf(a, id),
+      .token = ByteBuf.new(a),
+      .attributes = StrMap<ByteBuf>.new(a),
+      .flash = StrMap<ByteBuf>.new(a),
+      .flashNew = Vec<ByteBuf>.new(a),
+      .flashOld = Vec<ByteBuf>.new(a),
+      .dirty = false,
+      .isNew = false,
+      .replacedId = .None,
+    }
+    match JsonDoc.parse(a, payload) {
+      .Ok(doc) => {
+        match state.take(&doc) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+        }
+      },
+      .Err(_) => {},
+    }
+    if (state.token.isEmpty()) {
+      state.token = try generateSessionId(a)
+      match state.attributes.insert(TOKEN_KEY, try copyBuf(a, state.token.asStr())) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+      }
+    }
+    return .Ok(state)
+  }
+
+  fn take(self: &mut Self, doc: &JsonDoc) -> Result<bool, AllocError> {
+    var a = self._alloc
+    var entries = doc.entries(doc.root())
+    while let .Some(entry) = entries.next() {
+      if (text.eq(entry.key, FLASH_KEY)) {
+        self.flashOld = try readKeys(a, doc, entry.val, "old")
+        self.flashNew = try readKeys(a, doc, entry.val, "new")
+        continue
+      }
+      if let .Some(value) = doc.asStr(entry.val) {
+        if (text.eq(entry.key, TOKEN_KEY)) { self.token = try ByteBuf.fromStr(a, value) }
+        _ = try self.attributes.insert(entry.key, try ByteBuf.fromStr(a, value))
+      }
+    }
+    var old = self.flashOld.asSlice()
+    for (var i: usize = 0; i < old.len; i++) {
+      var k = old[i].asStr()
+      if let .Some(v) = self.attributes.get(k) { _ = try self.flash.insert(k, try v.clone(a)) }
+    }
+    return .Ok(true)
+  }
+
+  pub fn idStr(self: &Self) -> str {
+    return self.id.asStr()
+  }
+
+  pub fn tokenStr(self: &Self) -> str {
+    return self.token.asStr()
+  }
+
+  pub fn get(self: &Self, key: str) -> Option<str> {
+    return match self.attributes.get(key) {
+      .Some(v) => .Some(v.asStr()),
+      .None => .None,
+    }
+  }
+
+  pub fn getOwned(self: &Self, a: AllocRef, key: str) -> Result<Option<ByteBuf>, Error> {
+    return match self.attributes.get(key) {
+      .Some(v) => {
+        var c = match v.clone(a) {
+          .Ok(b) => b,
+          .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+        }
+        return .Ok(.Some(c))
+      },
+      .None => .Ok(.None),
+    }
+  }
+
+  pub fn has(self: &Self, key: str) -> bool {
+    return self.attributes.contains(key)
+  }
+
+  pub fn put(self: &mut Self, key: str, value: str) -> Result<bool, Error> {
+    var vb = try copyBuf(self._alloc, value)
+    match self.attributes.insert(key, vb) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    if (text.eq(key, TOKEN_KEY)) {
+      self.token = try copyBuf(self._alloc, value)
+    }
+    self.dirty = true
+    return .Ok(true)
+  }
+
+  pub fn remove(self: &mut Self, key: str) {
+    _ = self.attributes.remove(key)
+    _ = self.flash.remove(key)
+    self.dirty = true
+  }
+
+  pub fn pull(self: &mut Self, a: AllocRef, key: str) -> Result<Option<ByteBuf>, Error> {
+    var val = try self.getOwned(a, key)
+    var found = false
+    match &val {
+      .Some(_) => { found = true },
+      .None => {},
+    }
+    if (found) {
+      self.remove(key)
+    }
+    return .Ok(val)
+  }
+
+  /// Stores a value for the current and next requests (matching upstream `Session::flash`).
+  pub fn flashValue(self: &mut Self, key: str, value: str) -> Result<bool, Error> {
+    var vb = try copyBuf(self._alloc, value)
+    match self.attributes.insert(key, vb) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    var fb = try copyBuf(self._alloc, value)
+    match self.flash.insert(key, fb) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    _ = try pushUniqueKey(self._alloc, &mut self.flashNew, key)
+    removeKeyFromVec(&mut self.flashOld, key)
+    self.dirty = true
+    return .Ok(true)
+  }
+
+  /// Stores a value for the current request only (matching upstream `Session::now`).
+  pub fn now(self: &mut Self, key: str, value: str) -> Result<bool, Error> {
+    var vb = try copyBuf(self._alloc, value)
+    match self.attributes.insert(key, vb) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    _ = try pushUniqueKey(self._alloc, &mut self.flashOld, key)
+    self.dirty = true
+    return .Ok(true)
+  }
+
+  pub fn reflash(self: &mut Self) -> Result<bool, Error> {
+    var oldSlice = self.flashOld.asSlice()
+    for (var i: usize = 0; i < oldSlice.len; i++) {
+      _ = try pushUniqueKey(self._alloc, &mut self.flashNew, oldSlice[i].asStr())
+    }
+    self.flashOld.clear()
+    self.dirty = true
+    return .Ok(true)
+  }
+
+  pub fn keep(self: &mut Self, keys: &[str]) -> Result<bool, Error> {
+    for (var i: usize = 0; i < keys.len; i++) {
+      _ = try pushUniqueKey(self._alloc, &mut self.flashNew, keys[i])
+      removeKeyFromVec(&mut self.flashOld, keys[i])
+    }
+    self.dirty = true
+    return .Ok(true)
+  }
+
+  /// Clears all attributes except the CSRF token.
+  pub fn flush(self: &mut Self) -> Result<bool, Error> {
+    var tokCopy = match self.token.clone(self._alloc) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    self.attributes.clear()
+    self.flash.clear()
+    self.flashNew.clear()
+    self.flashOld.clear()
+    match self.attributes.insert(TOKEN_KEY, tokCopy) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    self.dirty = true
+    return .Ok(true)
+  }
+
+  pub fn regenerateToken(self: &mut Self) -> Result<bool, Error> {
+    var tok = try generateSessionId(self._alloc)
+    var tokCopy = match tok.clone(self._alloc) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    self.token = tok
+    match self.attributes.insert(TOKEN_KEY, tokCopy) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    self.dirty = true
+    return .Ok(true)
+  }
+
+  pub fn regenerate(self: &mut Self) -> Result<bool, Error> {
+    var newId = try generateSessionId(self._alloc)
+    var newTok = try generateSessionId(self._alloc)
+    var tokCopy = match newTok.clone(self._alloc) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    match &self.replacedId {
+      .Some(_) => {},
+      .None => {
+        var oldId = match self.id.clone(self._alloc) {
+          .Ok(b) => b,
+          .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+        }
+        self.replacedId = .Some(oldId)
+      },
+    }
+    self.id = newId
+    self.token = newTok
+    match self.attributes.insert(TOKEN_KEY, tokCopy) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    self.dirty = true
+    return .Ok(true)
+  }
+
+  pub fn invalidate(self: &mut Self) -> Result<bool, Error> {
+    self.attributes.clear()
+    self.flash.clear()
+    self.flashNew.clear()
+    self.flashOld.clear()
+    return self.regenerate()
+  }
+
+  pub fn setPreviousUrl(self: &mut Self, url: str) -> Result<bool, Error> {
+    return self.put(PREVIOUS_URL_KEY, url)
+  }
+
+  pub fn previousUrl(self: &Self) -> Option<str> {
+    return self.get(PREVIOUS_URL_KEY)
+  }
+
+  /// Ages flash keys and produces a snapshot for persistence in `SessionStore`.
+  pub fn finalizeForSave(self: &mut Self) -> Result<SavedSession, Error> {
+    var oldSlice = self.flashOld.asSlice()
+    for (var i: usize = 0; i < oldSlice.len; i++) {
+      var k = oldSlice[i].asStr()
+      _ = self.attributes.remove(k)
+      _ = self.flash.remove(k)
+    }
+    var nextOld = try cloneBufVec(self._alloc, &self.flashNew)
+    self.flashOld = nextOld
+    self.flashNew.clear()
+
+    // Mirror active next-request flash keys into `flash`.
+    self.flash.clear()
+    var nextOldSlice = self.flashOld.asSlice()
+    for (var i: usize = 0; i < nextOldSlice.len; i++) {
+      var k = nextOldSlice[i].asStr()
+      match self.attributes.get(k) {
+        .Some(v) => {
+          var vc = match v.clone(self._alloc) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+          }
+          match self.flash.insert(k, vc) {
+            .Ok(_) => {},
+            .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+          }
+        },
+        .None => {},
+      }
+    }
+
+    var destroy: Option<ByteBuf> = .None
+    var hadReplaced = false
+    match &self.replacedId {
+      .Some(old) => {
+        var oc = match old.clone(self._alloc) {
+          .Ok(b) => b,
+          .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+        }
+        destroy = .Some(oc)
+        hadReplaced = true
+      },
+      .None => {},
+    }
+    self.replacedId = .None
+
+    var idCopy = match self.id.clone(self._alloc) {
+      .Ok(b) => b,
+      .Err(e) => { return .Err(Error.fromAlloc(self._alloc, e)) },
+    }
+    var payload = match encodePayload(self._alloc, &self.attributes, &self.flashOld, &self.flashNew) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(Error.oom(self._alloc)) },
+    }
+    var writeExisting = !self.isNew && !hadReplaced
+
+    return .Ok(SavedSession {
+      .id = idCopy,
+      .payload = payload,
+      .writeExisting = writeExisting,
+      .destroyId = destroy,
+    })
+  }
+}
+
+/// A session in a `SessionStore`: its payload and when it was written, as upstream `store::Stored`.
+pub owned struct StoredSession {
+  pub payload: ByteBuf,
+  pub writtenAt: u64,
+}
+
+unsafe impl Send for StoredSession {}
+
+fn isSessionExpired(writtenAt: u64, nowSecs: u64, lifetimeSecs: u64) -> bool {
+  if (nowSecs <= writtenAt) {
+    return false
+  }
+  return (nowSecs - writtenAt) > lifetimeSecs
+}
+
+/// Thread-safe in-memory session store matching upstream `session::MemoryStore`.
+pub owned struct SessionStore {
+  _sync: SyncAllocRef,
+  sessions: Mutex<SessionTable>,
+}
+
+/// The sessions, and the size at which expired ones are next removed.
+owned struct SessionTable {
+  map: StrMap<StoredSession>,
+  sweepAt: usize,
+}
+
+unsafe impl Send for SessionTable {}
+
+const FIRST_SWEEP: usize = 1024
+
+fn removeExpired(map: &mut StrMap<StoredSession>, nowSecs: u64, lifetimeSecs: u64) {
+  var i: usize = 0
+  while (i < map.len()) {
+    var expired = match map.valAt(i) {
+      .Some(s) => isSessionExpired(s.writtenAt, nowSecs, lifetimeSecs),
+      .None => false,
+    }
+    if (expired) {
+      _ = map.swapRemoveAt(i)
+    } else {
+      i += 1
+    }
+  }
+}
+
+unsafe impl Send for SessionStore {}
+unsafe impl Sync for SessionStore {}
+
+impl SessionStore {
+  pub fn new(sync: SyncAllocRef) -> SessionStore {
+    return SessionStore {
+      ._sync = sync,
+      .sessions = Mutex<SessionTable>.new(SessionTable {
+        .map = StrMap<StoredSession>.new(sync.asAllocRef()),
+        .sweepAt = FIRST_SWEEP,
+      }),
+    }
+  }
+
+  pub fn len(self: &Self) -> usize {
+    var g = self.sessions.lock()
+    return g.get().map.len()
+  }
+
+  pub fn read(self: &Self, id: str, nowSecs: u64, lifetimeSecs: u64) -> Result<Option<SessionState>, Error> {
+    var a = self._sync.asAllocRef()
+    var payload = ByteBuf.new(a)
+    {
+      var g = self.sessions.lock()
+      var stored = match g.get().map.get(id) {
+        .Some(s) => s,
+        .None => { return .Ok(.None) },
+      }
+      if (isSessionExpired(stored.writtenAt, nowSecs, lifetimeSecs)) {
+        return .Ok(.None)
+      }
+      payload = try copyBuf(a, stored.payload.asStr())
+    }
+    return match SessionState.fromPayload(self._sync, id, payload.asStr()) {
+      .Ok(state) => .Ok(.Some(state)),
+      .Err(e) => .Err(e),
+    }
+  }
+
+  pub fn write(self: &Self, saved: &mut SavedSession, nowSecs: u64, lifetimeSecs: u64) -> Result<bool, Error> {
+    var a = self._sync.asAllocRef()
+    var g = self.sessions.lock()
+    var table = g.getMut()
+    // Sweeping only after the table doubles keeps the cost per write constant.
+    if (table.map.len() >= table.sweepAt) {
+      removeExpired(&mut table.map, nowSecs, lifetimeSecs)
+      var next = table.map.len() * 2
+      table.sweepAt = next < FIRST_SWEEP ? FIRST_SWEEP : next
+    }
+    var map = &mut table.map
+    match &saved.destroyId {
+      .Some(oldId) => { _ = map.remove(oldId.asStr()) },
+      .None => {},
+    }
+    if (saved.writeExisting && !map.contains(saved.id.asStr())) {
+      return .Ok(false)
+    }
+    var entry = StoredSession {
+      .payload = replace(&mut saved.payload, ByteBuf.new(a)),
+      .writtenAt = nowSecs,
+    }
+    match map.insert(saved.id.asStr(), entry) {
+      .Ok(_) => { return .Ok(true) },
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+  }
+
+  pub fn destroy(self: &Self, id: str) {
+    var g = self.sessions.lock()
+    _ = g.getMut().map.remove(id)
+  }
+
+  pub fn collectGarbage(self: &Self, nowSecs: u64, lifetimeSecs: u64) {
+    var g = self.sessions.lock()
+    removeExpired(&mut g.getMut().map, nowSecs, lifetimeSecs)
+  }
+}
+
+/// Request-extension handle sharing `Arc<Mutex<SessionState>>` between middleware and handlers.
+pub owned struct SessionHandle {
+  pub state: Arc<Mutex<SessionState>>,
+}
+
+unsafe impl Send for SessionHandle {}
+unsafe impl Sync for SessionHandle {}
+
+impl SessionHandle {
+  pub fn clone(self: &Self) -> SessionHandle {
+    return SessionHandle { .state = self.state.clone() }
+  }
+}
+
+pub fn dropSessionHandle(ptr: *void, a: AllocRef) {
+  if (ptr != nullptr) {
+    var alloc = a
+    unsafe {
+      destroy<SessionHandle>(&mut alloc, @cast<*SessionHandle>(ptr))
+    }
+  }
+}
+
+pub fn getRequestSession(req: &Request) -> Option<SessionHandle> {
+  return match req.extensionRaw(SESSION_EXT_KEY) {
+    .Some(ptr) => {
+      if (ptr == nullptr) {
+        return .None
+      }
+      var h = unsafe { &*(@cast<*const SessionHandle>(ptr)) }
+      return .Some(h.clone())
+    },
+    .None => .None,
+  }
+}
+
+pub fn sessionGetOwned(a: AllocRef, req: &Request, key: str) -> Result<Option<ByteBuf>, Error> {
+  return match getRequestSession(req) {
+    .Some(h) => {
+      var g = h.state.get().lock()
+      return g.get().getOwned(a, key)
+    },
+    .None => .Ok(.None),
+  }
+}
+
+pub fn sessionPut(req: &Request, key: str, value: str) -> Result<bool, Error> {
+  return match getRequestSession(req) {
+    .Some(h) => {
+      var g = h.state.get().lock()
+      return g.getMut().put(key, value)
+    },
+    .None => .Err(Error.internal(req.alloc, "there's no session: only routes in the `web` group have one")),
+  }
+}
+
+pub fn sessionFlash(req: &Request, key: str, value: str) -> Result<bool, Error> {
+  return match getRequestSession(req) {
+    .Some(h) => {
+      var g = h.state.get().lock()
+      return g.getMut().flashValue(key, value)
+    },
+    .None => .Err(Error.internal(req.alloc, "there's no session: only routes in the `web` group have one")),
+  }
+}
+
+/// Gives the session a new ID. Call it when a visitor signs in, so an ID that someone else
+/// planted before is worthless.
+pub fn sessionRegenerate(req: &Request) -> Result<bool, Error> {
+  return match getRequestSession(req) {
+    .Some(h) => {
+      var g = h.state.get().lock()
+      return g.getMut().regenerate()
+    },
+    .None => .Err(Error.internal(req.alloc, "there's no session: only routes in the `web` group have one")),
+  }
+}
+
+/// Empties the session and gives it a new ID. Call it when a visitor signs out.
+pub fn sessionInvalidate(req: &Request) -> Result<bool, Error> {
+  return match getRequestSession(req) {
+    .Some(h) => {
+      var g = h.state.get().lock()
+      return g.getMut().invalidate()
+    },
+    .None => .Err(Error.internal(req.alloc, "there's no session: only routes in the `web` group have one")),
+  }
+}
+
+pub fn sessionTokenOwned(a: AllocRef, req: &Request) -> Result<Option<ByteBuf>, Error> {
+  return match getRequestSession(req) {
+    .Some(h) => {
+      var g = h.state.get().lock()
+      return .Ok(.Some(try copyBuf(a, g.get().tokenStr())))
+    },
+    .None => .Ok(.None),
+  }
+}
+
+pub fn isPrecognitive(req: &Request) -> bool {
+  return match req.header("precognition") {
+    .Some(v) => text.eqIgnoreAsciiCase(text.trimAscii(v), "true"),
+    .None => false,
+  }
+}
+
+fn isPrefetch(req: &Request) -> bool {
+  match req.header("purpose") {
+    .Some(v) => {
+      if (text.eqIgnoreAsciiCase(text.trimAscii(v), "prefetch")) return true
+    },
+    .None => {},
+  }
+  match req.header("x-moz") {
+    .Some(v) => {
+      if (text.eqIgnoreAsciiCase(text.trimAscii(v), "prefetch")) return true
+    },
+    .None => {},
+  }
+  return false
+}
+
+pub fn buildSessionCookie(
+  a: AllocRef,
+  name: str,
+  value: str,
+  lifetimeSecs: u64,
+  httpOnly: bool,
+  secure: bool,
+) -> Result<Cookie, Error> {
+  var c = match Cookie.new(a, name, value) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  c.httpOnly = httpOnly
+  c.secure = secure
+  c.maxAge = .Some(@cast<i64>(lifetimeSecs))
+  return .Ok(c)
+}
+
+pub owned struct StartSessionState {
+  pub sync: SyncAllocRef,
+  pub store: Arc<SessionStore>,
+}
+
+unsafe impl Send for StartSessionState {}
+unsafe impl Sync for StartSessionState {}
+
+fn finalizeSessionLocked(
+  sessArc: &Arc<Mutex<SessionState>>,
+  rememberUrl: bool,
+  prevUrl: str,
+) -> Result<SavedSession, Error> {
+  var g = sessArc.get().lock()
+  if (rememberUrl) {
+    _ = try g.getMut().setPreviousUrl(prevUrl)
+  }
+  return g.getMut().finalizeForSave()
+}
+
+fn startSessionCall(
+  ctxPtr: *const void,
+  req: &mut Request,
+  next: &mut Next,
+  ctx: &Context,
+) -> Result<Response, Error> {
+  var state = unsafe { &*(@cast<*const StartSessionState>(ctxPtr)) }
+  var a = req.alloc
+  var sync = state.sync
+  var syncA = sync.asAllocRef()
+  var cfg = ctx.config()
+  var cookieName = cfg.sessionCookie.asStr()
+  var lifetimeSecs = cfg.sessionLifetimeSecs
+  var secure = text.startsWith(cfg.appUrl.asStr(), "https://")
+
+  var initialOpt: Option<SessionState> = .None
+  match req.cookie(cookieName) {
+    .Some(incomingId) => {
+      if (isValidSessionId(incomingId)) {
+        initialOpt = try state.store.get().read(incomingId, ctx.nowSecs, lifetimeSecs)
+      }
+    },
+    .None => {},
+  }
+  var sessState = match initialOpt {
+    .Some(s) => s,
+    .None => try SessionState.new(sync),
+  }
+
+  var sessArc = match Arc<Mutex<SessionState>>.new(sync, Mutex<SessionState>.new(sessState)) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+
+  var handle: SessionHandle = { .state = sessArc.clone() }
+  var alloc = syncA
+  var handlePtr = match createInit<SessionHandle>(&mut alloc, handle) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.oom(a)) },
+  }
+  match req.setExtensionRaw(SESSION_EXT_KEY, @cast<*void>(handlePtr), dropSessionHandle, syncA) {
+    .Ok(_) => {},
+    .Err(err) => {
+      dropSessionHandle(@cast<*void>(handlePtr), syncA)
+      return .Err(err)
+    },
+  }
+
+  if (isPrecognitive(req)) {
+    return next.run(req)
+  }
+
+  var rememberUrl = req.method == HttpMethod.Get
+    && !text.eq(req.routeGroup.asStr(), "api")
+  && !req.ajax()
+  && !isPrefetch(req)
+  var prevUrl = ByteBuf.new(a)
+  if (rememberUrl) {
+    prevUrl = try req.fullUrl(a)
+  }
+
+  var res = try next.run(req)
+
+  var saved = try finalizeSessionLocked(&sessArc, rememberUrl, prevUrl.asStr())
+
+  _ = try state.store.get().write(&mut saved, ctx.nowSecs, lifetimeSecs)
+
+  var cookie = try buildSessionCookie(a, cookieName, saved.id.asStr(), lifetimeSecs, true, secure)
+  match res.withCookie(cookie) {
+    .Ok(_) => {},
+    .Err(err) => { return .Err(err) },
+  }
+  return .Ok(res)
+}
+
+pub fn dropStartSessionCtx(ptr: *void, a: AllocRef) {
+  if (ptr != nullptr) {
+    var alloc = a
+    unsafe {
+      destroy<StartSessionState>(&mut alloc, @cast<*StartSessionState>(ptr))
+    }
+  }
+}
+
+/// `StartSession` middleware backed by `SessionStore`.
+/// Caller owns the allocated `entry.ctx` and may release it with `dropStartSessionCtx`.
+pub fn startSessionMiddleware(sync: SyncAllocRef, store: Arc<SessionStore>) -> Result<MiddlewareEntry, Error> {
+  var state = StartSessionState {
+    .sync = sync,
+    .store = store,
+  }
+  var alloc = sync.asAllocRef()
+  var ptr = match createInit<StartSessionState>(&mut alloc, state) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.oom(sync.asAllocRef())) },
+  }
+  return .Ok(MiddlewareEntry {
+    .name = "StartSession",
+    .ctx = @cast<*const void>(ptr),
+    .call = startSessionCall,
+  })
+}

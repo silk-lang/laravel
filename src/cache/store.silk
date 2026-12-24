@@ -1,0 +1,377 @@
+// Mutex-protected in-memory cache store with TTL expiry, periodic sweeps, locks, and prefix repository.
+// Matches upstream crates/cache/src/cache/memory.rs and repository.rs.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.layout { AllocError }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+import std.text { eq, parseI64 }
+import core.str { StrMap }
+
+pub owned struct CacheEntry {
+  pub value: ByteBuf,
+  pub expiresAt: Option<u64>,
+}
+
+impl CacheEntry {
+  fn isLive(self: &Self, nowSecs: u64) -> bool {
+    return match self.expiresAt {
+      .Some(exp) => exp > nowSecs,
+      .None => true,
+    }
+  }
+}
+
+fn computeExpiry(nowSecs: u64, ttlSecs: u64) -> Option<u64> {
+  if (ttlSecs > (~0u64) - nowSecs) {
+    return .None
+  }
+  return .Some(nowSecs + ttlSecs)
+}
+
+fn makeI64Buf(a: AllocRef, v: i64) -> Option<ByteBuf> {
+  var b = ByteBuf.new(a)
+  match b.pushI64(v) {
+    .Ok(_) => { return .Some(b) },
+    .Err(_) => { return .None },
+  }
+}
+
+pub owned struct CacheInner {
+  alloc: AllocRef,
+  values: StrMap<CacheEntry>,
+  locks: StrMap<CacheEntry>,
+  writesSinceSweep: usize,
+}
+
+impl CacheInner {
+  fn new(a: AllocRef) -> CacheInner {
+    return CacheInner {
+      .alloc = a,
+      .values = StrMap<CacheEntry>.new(a),
+      .locks = StrMap<CacheEntry>.new(a),
+      .writesSinceSweep = 0,
+    }
+  }
+
+  fn sweepMap(map: &mut StrMap<CacheEntry>, nowSecs: u64) {
+    var i = map.len()
+    while (i > 0) {
+      i -= 1
+      var expired = match map.valAt(i) {
+        .Some(entry) => !entry.isLive(nowSecs),
+        .None => false,
+      }
+      if (expired) {
+        _ = map.swapRemoveAt(i)
+      }
+    }
+  }
+
+  fn sweep(self: &mut Self, nowSecs: u64) {
+    CacheInner.sweepMap(&mut self.values, nowSecs)
+    CacheInner.sweepMap(&mut self.locks, nowSecs)
+    self.writesSinceSweep = 0
+  }
+
+  fn liveValue(self: &mut Self, key: str, nowSecs: u64) -> Option<&mut CacheEntry> {
+    var expired = match self.values.get(key) {
+      .Some(entry) => !entry.isLive(nowSecs),
+      .None => false,
+    }
+    if (expired) {
+      _ = self.values.remove(key)
+      return .None
+    }
+    return self.values.getMut(key)
+  }
+
+  fn heldLock(self: &mut Self, name: str, nowSecs: u64) -> Option<&mut CacheEntry> {
+    var expired = match self.locks.get(name) {
+      .Some(entry) => !entry.isLive(nowSecs),
+      .None => false,
+    }
+    if (expired) {
+      _ = self.locks.remove(name)
+      return .None
+    }
+    return self.locks.getMut(name)
+  }
+
+  fn insertEntry(self: &mut Self, key: str, val: ByteBuf, ttlSecs: u64, nowSecs: u64) {
+    var entry = CacheEntry {
+      .value = val,
+      .expiresAt = computeExpiry(nowSecs, ttlSecs),
+    }
+    _ = self.values.insert(key, entry)
+    self.writesSinceSweep += 1
+    var total = self.values.len() + self.locks.len()
+    var threshold = (total < 64) ? 64usize : total
+    if (self.writesSinceSweep >= threshold) {
+      self.sweep(nowSecs)
+    }
+  }
+}
+
+pub owned struct MemoryStore {
+  pub alloc: SyncAllocRef,
+  inner: Mutex<CacheInner>,
+}
+
+unsafe impl Send for MemoryStore {}
+unsafe impl Sync for MemoryStore {}
+
+impl MemoryStore {
+  pub fn new(syncAlloc: SyncAllocRef) -> MemoryStore {
+    return MemoryStore {
+      .alloc = syncAlloc,
+      .inner = Mutex<CacheInner>.new(CacheInner.new(syncAlloc.asAllocRef())),
+    }
+  }
+
+  pub fn get(self: &Self, a: AllocRef, key: str, nowSecs: u64) -> Option<ByteBuf> {
+    var g = self.inner.lock()
+    var entry = match g.getMut().liveValue(key, nowSecs) {
+      .Some(e) => e,
+      .None => { return .None },
+    }
+    return match ByteBuf.fromSlice(a, entry.value.asBytes()) {
+      .Ok(b) => .Some(b),
+      .Err(_) => .None,
+    }
+  }
+
+  pub fn put(self: &Self, key: str, val: str, ttlSecs: u64, nowSecs: u64) {
+    var g = self.inner.lock()
+    var inner = g.getMut()
+    if (ttlSecs == 0) {
+      _ = inner.values.remove(key)
+      return
+    }
+    var valBuf = match ByteBuf.fromStr(inner.alloc, val) {
+      .Ok(b) => b,
+      .Err(_) => { return },
+    }
+    inner.insertEntry(key, valBuf, ttlSecs, nowSecs)
+  }
+
+  pub fn add(self: &Self, key: str, val: str, ttlSecs: u64, nowSecs: u64) -> bool {
+    if (ttlSecs == 0) {
+      return false
+    }
+    return self.compareAndSwap(key, false, "", val, ttlSecs, nowSecs)
+  }
+
+  pub fn compareAndSwap(self: &Self, key: str, hasCurrent: bool, current: str, newVal: str, ttlSecs: u64, nowSecs: u64) -> bool {
+    var g = self.inner.lock()
+    var inner = g.getMut()
+    match inner.liveValue(key, nowSecs) {
+      .Some(entry) => {
+        if (!hasCurrent || !eq(entry.value.asStr(), current)) {
+          return false
+        }
+      },
+      .None => {
+        if (hasCurrent) {
+          return false
+        }
+      },
+    }
+    var valBuf = match ByteBuf.fromStr(inner.alloc, newVal) {
+      .Ok(b) => b,
+      .Err(_) => { return false },
+    }
+    inner.insertEntry(key, valBuf, ttlSecs, nowSecs)
+    return true
+  }
+
+  pub fn increment(self: &Self, key: str, by: i64, nowSecs: u64) -> Option<i64> {
+    var g = self.inner.lock()
+    var inner = g.getMut()
+    var alloc = inner.alloc
+    var entry = match inner.liveValue(key, nowSecs) {
+      .Some(e) => e,
+      .None => { return .None },
+    }
+    var cur = match parseI64(entry.value.asStr()) {
+      .Some(v) => v,
+      .None => { return .None },
+    }
+    var next = cur + by
+    match makeI64Buf(alloc, next) {
+      .Some(b) => { entry.value = b },
+      .None => { return .None },
+    }
+    return .Some(next)
+  }
+
+  pub fn incrementOrAdd(self: &Self, key: str, by: i64, ttlSecs: u64, nowSecs: u64) -> i64 {
+    var g = self.inner.lock()
+    var inner = g.getMut()
+    var alloc = inner.alloc
+    match inner.liveValue(key, nowSecs) {
+      .Some(entry) => {
+        var cur = match parseI64(entry.value.asStr()) {
+          .Some(v) => v,
+          .None => 0i64,
+        }
+        var next = cur + by
+        match makeI64Buf(alloc, next) {
+          .Some(b) => { entry.value = b },
+          .None => {},
+        }
+        return next
+      },
+      .None => {},
+    }
+    if (ttlSecs > 0) {
+      match makeI64Buf(alloc, by) {
+        .Some(b) => { inner.insertEntry(key, b, ttlSecs, nowSecs) },
+        .None => {},
+      }
+    }
+    return by
+  }
+
+  pub fn forget(self: &Self, key: str, nowSecs: u64) -> bool {
+    var g = self.inner.lock()
+    return match g.getMut().values.remove(key) {
+      .Some(entry) => entry.isLive(nowSecs),
+      .None => false,
+    }
+  }
+
+  pub fn flush(self: &Self) {
+    var g = self.inner.lock()
+    g.getMut().values.clear()
+  }
+
+  pub fn prune(self: &Self, nowSecs: u64) {
+    var g = self.inner.lock()
+    g.getMut().sweep(nowSecs)
+  }
+
+  pub fn len(self: &Self, nowSecs: u64) -> usize {
+    var g = self.inner.lock()
+    var inner = g.getMut()
+    inner.sweep(nowSecs)
+    return inner.values.len()
+  }
+
+  pub fn acquireLock(self: &Self, name: str, owner: str, ttlSecs: u64, nowSecs: u64) -> bool {
+    var g = self.inner.lock()
+    var inner = g.getMut()
+    match inner.heldLock(name, nowSecs) {
+      .Some(_) => { return false },
+      .None => {},
+    }
+    var ownerBuf = match ByteBuf.fromStr(inner.alloc, owner) {
+      .Ok(b) => b,
+      .Err(_) => { return false },
+    }
+    _ = inner.locks.insert(name, CacheEntry {
+      .value = ownerBuf,
+      .expiresAt = computeExpiry(nowSecs, ttlSecs),
+    })
+    return true
+  }
+
+  pub fn releaseLock(self: &Self, name: str, owner: str, nowSecs: u64) -> bool {
+    var g = self.inner.lock()
+    var inner = g.getMut()
+    var matchOwner = match inner.heldLock(name, nowSecs) {
+      .Some(lock) => eq(lock.value.asStr(), owner),
+      .None => false,
+    }
+    if (!matchOwner) {
+      return false
+    }
+    _ = inner.locks.remove(name)
+    return true
+  }
+}
+
+pub owned struct CacheRepository {
+  pub store: Arc<MemoryStore>,
+  pub prefix: ByteBuf,
+}
+
+impl CacheRepository {
+  pub fn new(a: AllocRef, store: Arc<MemoryStore>, prefix: str) -> Result<CacheRepository, AllocError> {
+    return .Ok(CacheRepository {
+      .store = store,
+      .prefix = try ByteBuf.fromStr(a, prefix),
+    })
+  }
+
+  fn prefixedKey(self: &Self, a: AllocRef, key: str) -> Result<ByteBuf, AllocError> {
+    var out = try ByteBuf.withCapacity(a, self.prefix.len() + key.len)
+    try out.pushBytes(self.prefix.asBytes())
+    try out.pushStr(key)
+    return .Ok(out)
+  }
+
+  pub fn get(self: &Self, a: AllocRef, key: str, nowSecs: u64) -> Option<ByteBuf> {
+    var full = match self.prefixedKey(a, key) {
+      .Ok(b) => b,
+      .Err(_) => { return .None },
+    }
+    return self.store.get().get(a, full.asStr(), nowSecs)
+  }
+
+  pub fn has(self: &Self, a: AllocRef, key: str, nowSecs: u64) -> bool {
+    return match self.get(a, key, nowSecs) {
+      .Some(_) => true,
+      .None => false,
+    }
+  }
+
+  pub fn put(self: &Self, key: str, val: str, ttlSecs: u64, nowSecs: u64) {
+    var a = self.store.get().alloc.asAllocRef()
+    var full = match self.prefixedKey(a, key) {
+      .Ok(b) => b,
+      .Err(_) => { return },
+    }
+    self.store.get().put(full.asStr(), val, ttlSecs, nowSecs)
+  }
+
+  pub fn add(self: &Self, key: str, val: str, ttlSecs: u64, nowSecs: u64) -> bool {
+    var a = self.store.get().alloc.asAllocRef()
+    var full = match self.prefixedKey(a, key) {
+      .Ok(b) => b,
+      .Err(_) => { return false },
+    }
+    return self.store.get().add(full.asStr(), val, ttlSecs, nowSecs)
+  }
+
+  pub fn increment(self: &Self, key: str, by: i64, nowSecs: u64) -> Option<i64> {
+    var a = self.store.get().alloc.asAllocRef()
+    var full = match self.prefixedKey(a, key) {
+      .Ok(b) => b,
+      .Err(_) => { return .None },
+    }
+    return self.store.get().increment(full.asStr(), by, nowSecs)
+  }
+
+  pub fn incrementOrAdd(self: &Self, key: str, by: i64, ttlSecs: u64, nowSecs: u64) -> i64 {
+    var a = self.store.get().alloc.asAllocRef()
+    var full = match self.prefixedKey(a, key) {
+      .Ok(b) => b,
+      .Err(_) => { return by },
+    }
+    return self.store.get().incrementOrAdd(full.asStr(), by, ttlSecs, nowSecs)
+  }
+
+  pub fn forget(self: &Self, key: str, nowSecs: u64) -> bool {
+    var a = self.store.get().alloc.asAllocRef()
+    var full = match self.prefixedKey(a, key) {
+      .Ok(b) => b,
+      .Err(_) => { return false },
+    }
+    return self.store.get().forget(full.asStr(), nowSecs)
+  }
+
+  pub fn flush(self: &Self) {
+    self.store.get().flush()
+  }
+}

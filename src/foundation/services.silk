@@ -1,0 +1,39 @@
+// The services every application has, and how handlers reach them.
+import std.mem.allocator { AllocRef, destroy }
+import std.sync.arc { Arc }
+import cache { CacheRepository, MemoryStore, RateLimiter }
+import core.context { Context }
+import core.error { Error }
+import database { Database }
+import routing { Router }
+import session { SessionStore }
+import view { TemplateEngine }
+
+pub const SERVICES_KEY: str = "laravel.services"
+
+pub owned struct Services {
+  pub db: Arc<Database>,
+  pub cacheStore: Arc<MemoryStore>,
+  pub cache: Arc<CacheRepository>,
+  pub rateLimiter: Arc<RateLimiter>,
+  pub sessions: Arc<SessionStore>,
+  pub views: Arc<TemplateEngine>,
+  pub router: Arc<Router>,
+}
+
+unsafe impl Send for Services {}
+unsafe impl Sync for Services {}
+
+pub fn dropServices(ptr: *void, a: AllocRef) {
+  if (ptr != nullptr) {
+    var alloc = a
+    unsafe { destroy<Services>(&mut alloc, @cast<*Services>(ptr)) }
+  }
+}
+
+pub fn services(ctx: &Context) -> Result<&Services, Error> {
+  return match ctx.servicePtr(SERVICES_KEY) {
+    .Some(p) => .Ok(unsafe { &*@cast<*const Services>(p) }),
+    .None => .Err(Error.internal(ctx.syncAlloc().asAllocRef(), "the application has no services")),
+  }
+}

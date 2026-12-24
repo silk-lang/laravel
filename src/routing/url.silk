@@ -1,0 +1,250 @@
+// HMAC-SHA256 signed URL generation and verification matching upstream routing/signed.rs.
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text
+import std.uri.percent
+import core.error { Error }
+import core.str { asciiLower }
+import core.crypt { hmacSha256Hex, hmacSha256VerifyHex }
+
+const SIGNATURE_KEY: str = "signature"
+const EXPIRES_KEY: str = "expires"
+
+fn oom(a: AllocRef) -> Error {
+  return Error.fromKind(a, .OutOfMemory, "out of memory")
+}
+
+fn invalidSig(a: AllocRef) -> Error {
+  return Error.fromKind(a, .Forbidden, "Invalid signature.")
+}
+
+fn expiredSig(a: AllocRef) -> Error {
+  return Error.fromKind(a, .Forbidden, "This link has expired.")
+}
+
+/// Build the canonical signed URL payload: lowercased origin (stripping :80 on http, :443 on https),
+/// path trimmed of trailing '/', plus optional non-empty `?query`.
+pub fn signedPayload(a: AllocRef, origin: str, path: str, query: Option<str>) -> Result<ByteBuf, Error> {
+  const lowerOrigin = match asciiLower(a, origin) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(oom(a)) },
+  }
+  var orig = lowerOrigin.asStr()
+  if (text.startsWith(orig, "http://") && text.endsWith(orig, ":80")) {
+    orig = orig[0..orig.len - 3]
+  } else if (text.startsWith(orig, "https://") && text.endsWith(orig, ":443")) {
+    orig = orig[0..orig.len - 4]
+  }
+
+  var qLen: usize = 0
+  match query {
+    .Some(q) => {
+      if (q.len > 0) {
+        qLen = q.len + 1
+      }
+    },
+    .None => {},
+  }
+
+  var out = match ByteBuf.withCapacity(a, orig.len + path.len + qLen) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(oom(a)) },
+  }
+  match out.pushStr(orig) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+  match out.pushStr(path) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+
+  // Trim all trailing '/' from `{origin}{path}` (matches signed.rs:226).
+  while (out.len() > 0 && out.asBytes()[out.len() - 1] == '/') {
+    out.truncate(out.len() - 1)
+  }
+
+  match query {
+    .Some(q) => {
+      if (q.len > 0) {
+        match out.push('?') { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+        match out.pushStr(q) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      }
+    },
+    .None => {},
+  }
+  return .Ok(out)
+}
+
+/// Sign `origin + path` (which may include a query string) using the RAW `APP_KEY` string bytes.
+/// Optionally appends `expires=<expiresAt>` before signing.
+pub fn signPath(a: AllocRef, rawAppKey: str, origin: str, path: str, expiresAt: Option<u64>) -> Result<ByteBuf, Error> {
+  if (rawAppKey.len == 0) {
+    return .Err(Error.internal(a, "URLs can't be signed without an APP_KEY"))
+  }
+
+  var pathOnly = path
+  var baseQuery: Option<str> = .None
+  match text.findByte(path, '?', 0) {
+    .Some(qPos) => {
+      pathOnly = path[0..qPos]
+      const rest = path[qPos + 1..]
+      if (rest.len > 0) {
+        baseQuery = .Some(rest)
+      }
+    },
+    .None => {},
+  }
+
+  var effQuery = ByteBuf.new(a)
+  match baseQuery {
+    .Some(q) => {
+      match effQuery.pushStr(q) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+    },
+    .None => {},
+  }
+  match expiresAt {
+    .Some(exp) => {
+      if (!effQuery.isEmpty()) {
+        match effQuery.push('&') { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      }
+      match effQuery.pushStr("expires=") { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      match effQuery.pushU64(exp) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+    },
+    .None => {},
+  }
+
+  const effQueryOpt: Option<str> = effQuery.isEmpty() ? .None : .Some(effQuery.asStr())
+  const payload = try signedPayload(a, origin, pathOnly, effQueryOpt)
+
+  var sigHex: [64]u8 = {}
+  var parts: [1]&[u8] = { payload.asBytes() }
+  hmacSha256Hex(rawAppKey, &parts, &mut sigHex)
+
+  // Match Destination::url() + sign_path(): drop leading '/' only if pathOnly == "/".
+  var emitPath = pathOnly
+  if (emitPath.len == 1 && emitPath[0] == '/') {
+    emitPath = ""
+  }
+
+  var out = match ByteBuf.withCapacity(a, origin.len + emitPath.len + effQuery.len() + 80) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(oom(a)) },
+  }
+  match out.pushStr(origin) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+  match out.pushStr(emitPath) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+  match out.push('?') { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+  if (!effQuery.isEmpty()) {
+    match out.pushStr(effQuery.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+    match out.push('&') { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+  }
+  match out.pushStr("signature=") { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+  match out.pushBytes(&sigHex) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+  return .Ok(out)
+}
+
+owned struct DecodedPair {
+  name: ByteBuf,
+  value: ByteBuf,
+}
+
+fn decodeQueryPart(a: AllocRef, part: str) -> DecodedPair {
+  if (part.len == 0) {
+    return DecodedPair { .name = ByteBuf.new(a), .value = ByteBuf.new(a) }
+  }
+  var kRaw = part
+  var vRaw: str = ""
+  match text.findByte(part, '=', 0) {
+    .Some(eqPos) => {
+      kRaw = part[0..eqPos]
+      vRaw = part[eqPos + 1..]
+    },
+    .None => {},
+  }
+  const kDec = match percent.decodeForm(a, kRaw) {
+    .Ok(b) => b,
+    .Err(_) => { return DecodedPair { .name = ByteBuf.new(a), .value = ByteBuf.new(a) } },
+  }
+  const vDec = match percent.decodeForm(a, vRaw) {
+    .Ok(b) => b,
+    .Err(_) => { return DecodedPair { .name = ByteBuf.new(a), .value = ByteBuf.new(a) } },
+  }
+  return DecodedPair { .name = kDec, .value = vDec }
+}
+
+fn isIgnored(name: str, ignore: &[str]) -> bool {
+  for (var i: usize = 0; i < ignore.len; i++) {
+    if (text.eq(name, ignore[i])) {
+      return true
+    }
+  }
+  return false
+}
+
+/// Verify a signed URL using raw `APP_KEY` string bytes and constant-time HMAC comparison.
+/// Checks signature uniqueness, expiry uniqueness, omits `signature` and `ignore` keys (never `expires`),
+/// and validates `nowSecs <= expires` only after verifying the HMAC.
+pub fn verifySigned(a: AllocRef, rawAppKey: str, origin: str, path: str,
+  query: Option<str>, nowSecs: u64, ignore: &[str]) -> Result<bool, Error> {
+  const q = match query {
+    .Some(s) => s,
+    .None => "",
+  }
+
+  var signatures = Vec<ByteBuf>.new(a)
+  var expiresList = Vec<ByteBuf>.new(a)
+  var signedQuery = ByteBuf.new(a)
+  var firstSigned = true
+
+  var start: usize = 0
+  var i: usize = 0
+  while (i <= q.len) {
+    if (i == q.len || q[i] == '&') {
+      const part = q[start..i]
+      const pair = decodeQueryPart(a, part)
+      const name = pair.name.asStr()
+      if (text.eq(name, SIGNATURE_KEY)) {
+        match signatures.push(pair.value) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      } else if (text.eq(name, EXPIRES_KEY)) {
+        match expiresList.push(pair.value) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+        if (!firstSigned) {
+          match signedQuery.push('&') { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+        }
+        firstSigned = false
+        match signedQuery.pushStr(part) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      } else if (!isIgnored(name, ignore)) {
+        if (!firstSigned) {
+          match signedQuery.push('&') { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+        }
+        firstSigned = false
+        match signedQuery.pushStr(part) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+
+  if (signatures.len() != 1 || expiresList.len() > 1) {
+    return .Err(invalidSig(a))
+  }
+  if (rawAppKey.len == 0) {
+    return .Err(invalidSig(a))
+  }
+
+  const sqOpt: Option<str> = signedQuery.isEmpty() ? .None : .Some(signedQuery.asStr())
+  const payload = try signedPayload(a, origin, path, sqOpt)
+  var parts: [1]&[u8] = { payload.asBytes() }
+  if (!hmacSha256VerifyHex(rawAppKey, &parts, signatures.at(0).asStr())) {
+    return .Err(invalidSig(a))
+  }
+
+  if (expiresList.isEmpty()) {
+    return .Ok(true)
+  }
+  match text.parseU64(expiresList.at(0).asStr()) {
+    .Some(exp) => {
+      if (nowSecs <= exp) {
+        return .Ok(true)
+      }
+      return .Err(expiredSig(a))
+    },
+    .None => {
+      return .Err(invalidSig(a))
+    },
+  }
+}
