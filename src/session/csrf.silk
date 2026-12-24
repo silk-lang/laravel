@@ -1,0 +1,231 @@
+// CSRF protection middleware faithful to upstream
+// laravel-rust-framework/crates/http/src/session/forgery.rs (`PreventRequestForgery`).
+// Returns HTTP 403 TokenMismatch with `x-csrf-error: token-mismatch` (NOT 419).
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.crypto.digest { equal }
+import std.mem.allocator { AllocRef, SyncAllocRef, createInit, destroy }
+import std.text
+import core.context { Context }
+import core.error { Error }
+import http.pipeline { MiddlewareEntry, Next }
+import http.request { BodyKind, Request }
+import http.response { Response }
+import routing.router { HttpMethod }
+import session.encrypt_cookies { decryptCookieValue }
+import session.session { SessionHandle, buildSessionCookie, getRequestSession, isPrecognitive }
+
+pub const XSRF_COOKIE: str = "XSRF-TOKEN"
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+pub owned struct CsrfState {
+  pub except: Vec<ByteBuf>,
+  pub originOnly: bool,
+  pub allowSameSite: bool,
+}
+
+unsafe impl Send for CsrfState {}
+unsafe impl Sync for CsrfState {}
+
+fn isReadingMethod(m: HttpMethod) -> bool {
+  return m == HttpMethod.Get || m == HttpMethod.Head || m == HttpMethod.Options
+}
+
+fn isExcepted(req: &Request, except: &[ByteBuf]) -> bool {
+  for (var i: usize = 0; i < except.len; i++) {
+    if (req.resembles(except[i].asStr())) {
+      return true
+    }
+  }
+  return false
+}
+
+fn checkOrigin(req: &Request, originOnly: bool, allowSameSite: bool) -> Result<bool, Error> {
+  match req.header("sec-fetch-site") {
+    .Some(v) => {
+      if (text.eq(v, "same-origin")) {
+        return .Ok(true)
+      }
+      if (allowSameSite && text.eq(v, "same-site")) {
+        return .Ok(true)
+      }
+    },
+    .None => {},
+  }
+  if (originOnly) {
+    return .Err(Error.forbidden(req.alloc, "Origin mismatch."))
+  }
+  return .Ok(false)
+}
+
+fn extractRequestToken(a: AllocRef, req: &mut Request, ctx: &Context) -> Result<Option<ByteBuf>, Error> {
+  // 1. `_token` top-level field from JSON or form body (when body limit permits reading).
+  var mayReadBody = match req.maxBody {
+    .Some(_) => true,
+    .None => false,
+  }
+  if (mayReadBody && req.bodyKind() != BodyKind.Other) {
+    match try req.topLevelString("_token") {
+      .Some(tok) => {
+        if (!tok.isEmpty()) {
+          return .Ok(.Some(tok))
+        }
+      },
+      .None => {},
+    }
+  }
+
+  // 2. `X-CSRF-TOKEN` header.
+  match req.header("x-csrf-token") {
+    .Some(hdr) => {
+      if (hdr.len > 0) {
+        return .Ok(.Some(try copyBuf(a, hdr)))
+      }
+    },
+    .None => {},
+  }
+
+  // 3. Encrypted `X-XSRF-TOKEN` header bound to `XSRF-TOKEN` cookie name.
+  match req.header("x-xsrf-token") {
+    .Some(hdr) => {
+      match decryptCookieValue(a, ctx.encrypter(), XSRF_COOKIE, hdr) {
+        .Some(tok) => {
+          if (!tok.isEmpty()) {
+            return .Ok(.Some(tok))
+          }
+        },
+        .None => {},
+      }
+    },
+    .None => {},
+  }
+
+  return .Ok(.None)
+}
+
+fn readSessionTokenLocked(a: AllocRef, handle: &SessionHandle) -> Result<ByteBuf, Error> {
+  var g = handle.state.get().lock()
+  return copyBuf(a, g.get().tokenStr())
+}
+
+fn csrfCall(
+  ctxPtr: *const void,
+  req: &mut Request,
+  next: &mut Next,
+  ctx: &Context,
+) -> Result<Response, Error> {
+  var a = req.alloc
+  var sessionHandle = match getRequestSession(req) {
+    .Some(h) => h,
+    .None => {
+      return .Err(Error.internal(a, "PreventRequestForgery needs a session: it must run after StartSession"))
+    },
+  }
+
+  var originOnly = false
+  var allowSameSite = false
+  var excepted = false
+  if (ctxPtr != nullptr) {
+    var state = unsafe { &*(@cast<*const CsrfState>(ctxPtr)) }
+    originOnly = state.originOnly
+    allowSameSite = state.allowSameSite
+    excepted = isExcepted(req, state.except.asSlice())
+  }
+
+  var allowed = isReadingMethod(req.method) || excepted
+  if (!allowed) {
+    allowed = try checkOrigin(req, originOnly, allowSameSite)
+  }
+  if (!allowed) {
+    var candidateOpt = try extractRequestToken(a, req, ctx)
+    match candidateOpt {
+      .Some(cand) => {
+        var sessionTok = try readSessionTokenLocked(a, &sessionHandle)
+        allowed = equal(cand.asBytes(), sessionTok.asBytes())
+      },
+      .None => {
+        allowed = false
+      },
+    }
+  }
+
+  if (!allowed) {
+    return .Err(Error.tokenMismatch(a, "CSRF token mismatch."))
+  }
+
+  var refreshCookie = !originOnly && !isPrecognitive(req)
+  var cfg = ctx.config()
+  var lifetimeSecs = cfg.sessionLifetimeSecs
+  var secure = text.startsWith(cfg.appUrl.asStr(), "https://")
+
+  var res = try next.run(req)
+
+  if (refreshCookie) {
+    var tokenBuf = try readSessionTokenLocked(a, &sessionHandle)
+    var cookie = try buildSessionCookie(a, XSRF_COOKIE, tokenBuf.asStr(), lifetimeSecs, false, secure)
+    _ = try res.withCookie(cookie)
+  }
+
+  return .Ok(res)
+}
+
+pub fn dropCsrfCtx(ptr: *void, a: AllocRef) {
+  if (ptr != nullptr) {
+    var alloc = a
+    unsafe {
+      destroy<CsrfState>(&mut alloc, @cast<*CsrfState>(ptr))
+    }
+  }
+}
+
+/// Configurable `PreventRequestForgery` middleware supporting `originOnly` and `allowSameSite`.
+/// Caller owns `entry.ctx` (when non-null) and may release it with `dropCsrfCtx`.
+pub fn verifyCsrfMiddlewareWithOptions(
+  sync: SyncAllocRef,
+  except: &[str],
+  originOnly: bool,
+  allowSameSite: bool,
+) -> Result<MiddlewareEntry, Error> {
+  if (except.len == 0 && !originOnly && !allowSameSite) {
+    return .Ok(MiddlewareEntry {
+      .name = "PreventRequestForgery",
+      .ctx = nullptr,
+      .call = csrfCall,
+    })
+  }
+  var a = sync.asAllocRef()
+  var list = Vec<ByteBuf>.new(a)
+  for (var i: usize = 0; i < except.len; i++) {
+    var b = try copyBuf(a, except[i])
+    match list.push(b) {
+      .Ok(_) => {},
+      .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+    }
+  }
+  var state = CsrfState {
+    .except = list,
+    .originOnly = originOnly,
+    .allowSameSite = allowSameSite,
+  }
+  var alloc = a
+  var ptr = match createInit<CsrfState>(&mut alloc, state) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.oom(a)) },
+  }
+  return .Ok(MiddlewareEntry {
+    .name = "PreventRequestForgery",
+    .ctx = @cast<*const void>(ptr),
+    .call = csrfCall,
+  })
+}
+
+/// Default `PreventRequestForgery` middleware with optional excepted wildcard paths.
+pub fn verifyCsrfMiddleware(sync: SyncAllocRef, except: &[str]) -> Result<MiddlewareEntry, Error> {
+  return verifyCsrfMiddlewareWithOptions(sync, except, false, false)
+}

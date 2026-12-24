@@ -1,0 +1,998 @@
+// SQLite driver linking directly against system libsqlite3.so.0 (no external silk-modules dep).
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.layout { AllocError }
+import std.os.thread { currentThreadId }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+import std.text
+import core.error { Error, AppError }
+
+// --- Raw SQLite3 C ABI (no silk_sqlite_* symbols) ---
+extern fn strlen(s: *const u8) -> usize
+
+pub extern fn sqlite3_libversion() -> *const u8
+pub extern fn sqlite3_libversion_number() -> i32
+pub extern fn sqlite3_open_v2(path: *const u8, db: **void, flags: i32, vfs: *const u8) -> i32
+pub extern fn sqlite3_close_v2(db: *void) -> i32
+pub extern fn sqlite3_exec(db: *void, sql: *const u8, cb: *void, ctx: *void, error: **u8) -> i32
+pub extern fn sqlite3_errmsg(db: *void) -> *const u8
+pub extern fn sqlite3_errstr(code: i32) -> *const u8
+pub extern fn sqlite3_extended_result_codes(db: *void, enable: i32) -> i32
+pub extern fn sqlite3_extended_errcode(db: *void) -> i32
+pub extern fn sqlite3_busy_timeout(db: *void, ms: i32) -> i32
+pub extern fn sqlite3_changes64(db: *void) -> i64
+pub extern fn sqlite3_total_changes64(db: *void) -> i64
+pub extern fn sqlite3_last_insert_rowid(db: *void) -> i64
+pub extern fn sqlite3_get_autocommit(db: *void) -> i32
+pub extern fn sqlite3_prepare_v2(db: *void, sql: *const u8, size: i32, stmt: **void, tail: **const u8) -> i32
+pub extern fn sqlite3_prepare_v3(db: *void, sql: *const u8, size: i32, flags: u32, stmt: **void, tail: **const u8) -> i32
+pub extern fn sqlite3_finalize(stmt: *void) -> i32
+pub extern fn sqlite3_reset(stmt: *void) -> i32
+pub extern fn sqlite3_step(stmt: *void) -> i32
+pub extern fn sqlite3_stmt_readonly(stmt: *void) -> i32
+pub extern fn sqlite3_clear_bindings(stmt: *void) -> i32
+pub extern fn sqlite3_bind_parameter_count(stmt: *void) -> i32
+pub extern fn sqlite3_bind_null(stmt: *void, i: i32) -> i32
+pub extern fn sqlite3_bind_int64(stmt: *void, i: i32, n: i64) -> i32
+pub extern fn sqlite3_bind_double(stmt: *void, i: i32, n: f64) -> i32
+pub extern fn sqlite3_bind_text(stmt: *void, i: i32, data: *const u8, n: i32, destroy: *void) -> i32
+pub extern fn sqlite3_bind_blob(stmt: *void, i: i32, data: *const u8, n: i32, destroy: *void) -> i32
+pub extern fn sqlite3_bind_zeroblob64(stmt: *void, i: i32, n: u64) -> i32
+pub extern fn sqlite3_column_count(stmt: *void) -> i32
+pub extern fn sqlite3_column_type(stmt: *void, i: i32) -> i32
+pub extern fn sqlite3_column_int64(stmt: *void, i: i32) -> i64
+pub extern fn sqlite3_column_double(stmt: *void, i: i32) -> f64
+pub extern fn sqlite3_column_bytes(stmt: *void, i: i32) -> i32
+pub extern fn sqlite3_column_text(stmt: *void, i: i32) -> *const u8
+pub extern fn sqlite3_column_blob(stmt: *void, i: i32) -> *const u8
+pub extern fn sqlite3_column_name(stmt: *void, i: i32) -> *const u8
+pub extern fn sqlite3_free(pointer: *void) -> void
+
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_BUSY: i32 = 5
+pub const SQLITE_LOCKED: i32 = 6
+pub const SQLITE_NOMEM: i32 = 7
+pub const SQLITE_CONSTRAINT: i32 = 19
+pub const SQLITE_MISUSE: i32 = 21
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+
+pub const SQLITE_INTEGER: i32 = 1
+pub const SQLITE_FLOAT: i32 = 2
+pub const SQLITE_TEXT: i32 = 3
+pub const SQLITE_BLOB: i32 = 4
+pub const SQLITE_NULL: i32 = 5
+
+pub const SQLITE_OPEN_READONLY: i32 = 1
+pub const SQLITE_OPEN_READWRITE: i32 = 2
+pub const SQLITE_OPEN_CREATE: i32 = 4
+pub const SQLITE_OPEN_URI: i32 = 64
+pub const SQLITE_OPEN_MEMORY: i32 = 128
+pub const SQLITE_OPEN_NOMUTEX: i32 = 32768
+pub const SQLITE_OPEN_FULLMUTEX: i32 = 65536
+pub const SQLITE_PREPARE_PERSISTENT: u32 = 1
+
+pub const DEFAULT_STMT_CACHE_CAPACITY: usize = 100
+pub const DEFAULT_BUSY_TIMEOUT_MS: i32 = 5000
+
+inline fn transientDestructor() -> *void {
+  return unsafe { @cast<*void>(@cast<isize>(-1)) }
+}
+
+pub fn sqliteVersion() -> str<'static> {
+  var p = unsafe { sqlite3_libversion() }
+  if (p == nullptr) return ""
+  var s: str = { .ptr = p, .len = unsafe { strlen(p) } }
+  return s
+}
+
+pub fn sqliteVersionNumber() -> i32 {
+  return unsafe { sqlite3_libversion_number() }
+}
+
+fn dbOom(a: AllocRef) -> Error {
+  return Error.fromKind(a, AppError.OutOfMemory, "database out of memory")
+}
+
+fn dbErr(a: AllocRef, msg: str) -> Error {
+  return Error.fromKind(a, AppError.Db, msg)
+}
+
+fn dbErrCode(a: AllocRef, db: *void, code: i32) -> Error {
+  var buf = ByteBuf.new(a)
+  var p: *const u8 = nullptr
+  if (db != nullptr && code != SQLITE_NOMEM) {
+    p = unsafe { sqlite3_errmsg(db) }
+  }
+  if (p == nullptr) {
+    p = unsafe { sqlite3_errstr(code) }
+  }
+  if (p != nullptr) {
+    var msg: str = { .ptr = p, .len = unsafe { strlen(p) } }
+    match buf.pushStr(msg) {
+      .Ok(_) => {},
+      .Err(_) => { return dbOom(a) },
+    }
+  } else {
+    match buf.pushStr("sqlite error") {
+      .Ok(_) => {},
+      .Err(_) => { return dbOom(a) },
+    }
+  }
+  match buf.pushStr(" (code ") { .Ok(_) => {}, .Err(_) => {} }
+  match buf.pushI64(@cast<i64>(code)) { .Ok(_) => {}, .Err(_) => {} }
+  match buf.push(')') { .Ok(_) => {}, .Err(_) => {} }
+  return Error.fromKind(a, AppError.Db, buf.asStr())
+}
+
+fn hasNul(s: str) -> bool {
+  return match text.findByte(s, 0, 0) {
+    .Some(_) => true,
+    .None => false,
+  }
+}
+
+fn bufFromStr(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(dbOom(a)),
+  }
+}
+
+fn bufFromSlice(a: AllocRef, p: *const u8, size: usize) -> Result<ByteBuf, Error> {
+  if (size == 0) return .Ok(ByteBuf.new(a))
+  if (p == nullptr) return .Err(dbOom(a))
+  var sl: &[u8] = { .ptr = p, .len = size }
+  return match ByteBuf.fromSlice(a, sl) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(dbOom(a)),
+  }
+}
+
+// --- Typed SQLite Values and Rows ---
+pub enum DbValue {
+  Null,
+  Int(i64),
+  Float(f64),
+  Text(ByteBuf),
+  Blob(ByteBuf),
+}
+
+impl DbValue {
+  pub fn nullVal() -> DbValue {
+    return DbValue.Null
+  }
+
+  pub fn intVal(n: i64) -> DbValue {
+    return DbValue.Int(n)
+  }
+
+  pub fn floatVal(f: f64) -> DbValue {
+    return DbValue.Float(f)
+  }
+
+  pub fn textVal(a: AllocRef, s: str) -> Result<DbValue, Error> {
+    var b = try bufFromStr(a, s)
+    return .Ok(DbValue.Text(b))
+  }
+
+  pub fn blobVal(a: AllocRef, data: &[u8]) -> Result<DbValue, Error> {
+    var b = match ByteBuf.fromSlice(a, data) {
+      .Ok(v) => v,
+      .Err(_) => { return .Err(dbOom(a)) },
+    }
+    return .Ok(DbValue.Blob(b))
+  }
+
+  pub fn clone(self: &Self, a: AllocRef) -> Result<DbValue, Error> {
+    return match self {
+      .Null => .Ok(DbValue.Null),
+      .Int(n) => .Ok(DbValue.Int(*n)),
+      .Float(f) => .Ok(DbValue.Float(*f)),
+      .Text(b) => {
+        var c = match b.clone(a) {
+          .Ok(v) => v,
+          .Err(_) => { return .Err(dbOom(a)) },
+        }
+        return .Ok(DbValue.Text(c))
+      },
+      .Blob(b) => {
+        var c = match b.clone(a) {
+          .Ok(v) => v,
+          .Err(_) => { return .Err(dbOom(a)) },
+        }
+        return .Ok(DbValue.Blob(c))
+      },
+    }
+  }
+
+  pub fn asInt(self: &Self) -> Option<i64> {
+    return match self {
+      .Int(n) => .Some(*n),
+      _ => .None,
+    }
+  }
+
+  pub fn asFloat(self: &Self) -> Option<f64> {
+    return match self {
+      .Float(f) => .Some(*f),
+      .Int(n) => .Some(@cast<f64>(*n)),
+      _ => .None,
+    }
+  }
+
+  pub fn asStr(self: &Self) -> Option<str> {
+    return match self {
+      .Text(b) => .Some(b.asStr()),
+      _ => .None,
+    }
+  }
+
+  pub fn asBlob(self: &Self) -> Option<&[u8]> {
+    return match self {
+      .Blob(b) => .Some(b.asBytes()),
+      _ => .None,
+    }
+  }
+
+  pub fn isNull(self: &Self) -> bool {
+    return match self {
+      .Null => true,
+      _ => false,
+    }
+  }
+}
+
+pub owned struct Row {
+  pub cols: Vec<ByteBuf>,
+  pub vals: Vec<DbValue>,
+}
+
+impl Row {
+  pub fn new(a: AllocRef) -> Row {
+    return Row { .cols = Vec<ByteBuf>.new(a), .vals = Vec<DbValue>.new(a) }
+  }
+
+  pub fn len(self: &Self) -> usize {
+    return self.vals.len()
+  }
+
+  pub fn findCol(self: &Self, name: str) -> Option<usize> {
+    var i: usize = 0
+    while (i < self.cols.len()) {
+      if (self.cols.at(i).eqStr(name)) return .Some(i)
+      i = i + 1
+    }
+    return .None
+  }
+
+  pub fn get(self: &Self, name: str) -> Option<&DbValue> {
+    return match self.findCol(name) {
+      .Some(idx) => self.vals.get(idx),
+      .None => .None,
+    }
+  }
+
+  pub fn getAt(self: &Self, idx: usize) -> Option<&DbValue> {
+    return self.vals.get(idx)
+  }
+
+  pub fn getI64(self: &Self, name: str) -> Option<i64> {
+    return match self.get(name) {
+      .Some(v) => v.asInt(),
+      .None => .None,
+    }
+  }
+
+  pub fn getF64(self: &Self, name: str) -> Option<f64> {
+    return match self.get(name) {
+      .Some(v) => v.asFloat(),
+      .None => .None,
+    }
+  }
+
+  pub fn getStr(self: &Self, name: str) -> Option<str> {
+    return match self.get(name) {
+      .Some(v) => v.asStr(),
+      .None => .None,
+    }
+  }
+}
+
+// --- Connection with LRU Prepared Statement Cache ---
+// Invariant: stmtKeys[i] ByteBuf backing storage is never mutated/reallocated while its
+// str slice is stored in stmtIndex. On eviction, the old str key is removed from stmtIndex
+// and the sqlite3_stmt* is finalized before overwriting stmtKeys[i].
+pub owned struct Connection {
+  _db: *void,
+  _alloc: AllocRef,
+  _stmtCap: usize,
+  _stmtTick: u64,
+  _stmtKeys: Vec<ByteBuf>,
+  _stmtPtrs: Vec<*void>,
+  _stmtUsed: Vec<u64>,
+  _stmtIndex: HashMap<str, usize>,
+  pub cacheHits: u64,
+  pub cacheMisses: u64,
+}
+
+unsafe impl Send for Connection {}
+
+impl Drop for Connection {
+  fn drop(self: &mut Self) {
+    self.clearStatementCache()
+    if (self._db != nullptr) {
+      unsafe { _ = sqlite3_close_v2(self._db) }
+      self._db = nullptr
+    }
+  }
+}
+
+pub owned struct Transaction<'a> {
+  pub conn: &'a mut Connection,
+  pub active: bool,
+}
+
+fn isMemoryPath(path: str) -> bool {
+  return text.eq(path, ":memory:") || text.eq(path, "sqlite::memory:")
+}
+
+fn normalizeFilePath(path: str) -> str {
+  if (text.startsWith(path, "sqlite://")) {
+    var rest = path[9..path.len]
+    return match text.findByte(rest, '?', 0) {
+      .Some(pos) => rest[0..pos],
+      .None => rest,
+    }
+  }
+  return path
+}
+
+fn bindParam(a: AllocRef, db: *void, stmt: *void, idx: i32, val: &DbValue) -> Result<bool, Error> {
+  var rc: i32 = SQLITE_OK
+  match val {
+    .Null => {
+      rc = unsafe { sqlite3_bind_null(stmt, idx) }
+    },
+    .Int(n) => {
+      rc = unsafe { sqlite3_bind_int64(stmt, idx, *n) }
+    },
+    .Float(f) => {
+      rc = unsafe { sqlite3_bind_double(stmt, idx, *f) }
+    },
+    .Text(b) => {
+      var s = b.asStr()
+      if (s.len > 2147483647) return .Err(dbErr(a, "bound text exceeds SQLite i32 length"))
+      var empty: str = " "
+      var p = s.len == 0 ? empty.ptr : s.ptr
+      rc = unsafe { sqlite3_bind_text(stmt, idx, p, @cast<i32>(s.len), transientDestructor()) }
+    },
+    .Blob(b) => {
+      var data = b.asBytes()
+      if (data.len > 2147483647) return .Err(dbErr(a, "bound blob exceeds SQLite i32 length"))
+      if (data.len == 0) {
+        rc = unsafe { sqlite3_bind_zeroblob64(stmt, idx, 0) }
+      } else {
+        rc = unsafe {
+          sqlite3_bind_blob(stmt, idx, data.ptr, @cast<i32>(data.len), transientDestructor())
+        }
+      }
+    },
+  }
+  if (rc != SQLITE_OK) return .Err(dbErrCode(a, db, rc))
+  return .Ok(true)
+}
+
+fn extractRow(a: AllocRef, db: *void, stmt: *void, colCount: i32) -> Result<Row, Error> {
+  var row: Row = {
+    .cols = match Vec<ByteBuf>.withCapacity(a, @cast<usize>(colCount)) {
+      .Ok(v) => v,
+      .Err(_) => { return .Err(dbOom(a)) },
+    },
+    .vals = match Vec<DbValue>.withCapacity(a, @cast<usize>(colCount)) {
+      .Ok(v) => v,
+      .Err(_) => { return .Err(dbOom(a)) },
+    },
+  }
+  var i: i32 = 0
+  while (i < colCount) {
+    var namePtr = unsafe { sqlite3_column_name(stmt, i) }
+    if (namePtr == nullptr) return .Err(dbOom(a))
+    var nameBuf = try bufFromSlice(a, namePtr, unsafe { strlen(namePtr) })
+    match row.cols.push(nameBuf) { .Ok(_) => {}, .Err(_) => { return .Err(dbOom(a)) } }
+
+    var kind = unsafe { sqlite3_column_type(stmt, i) }
+    var val: DbValue = DbValue.Null
+    if (kind == SQLITE_INTEGER) {
+      val = DbValue.Int(unsafe { sqlite3_column_int64(stmt, i) })
+    } else if (kind == SQLITE_FLOAT) {
+      val = DbValue.Float(unsafe { sqlite3_column_double(stmt, i) })
+    } else if (kind == SQLITE_TEXT) {
+      var p = unsafe { sqlite3_column_text(stmt, i) }
+      var size = unsafe { sqlite3_column_bytes(stmt, i) }
+      if (size < 0) return .Err(dbErrCode(a, db, SQLITE_MISUSE))
+      var txt = try bufFromSlice(a, p, @cast<usize>(size))
+      val = DbValue.Text(txt)
+    } else if (kind == SQLITE_BLOB) {
+      var p = unsafe { sqlite3_column_blob(stmt, i) }
+      var size = unsafe { sqlite3_column_bytes(stmt, i) }
+      if (size < 0) return .Err(dbErrCode(a, db, SQLITE_MISUSE))
+      var blb = try bufFromSlice(a, p, @cast<usize>(size))
+      val = DbValue.Blob(blb)
+    }
+    match row.vals.push(val) { .Ok(_) => {}, .Err(_) => { return .Err(dbOom(a)) } }
+    i = i + 1
+  }
+  return .Ok(row)
+}
+
+impl Connection {
+  pub fn open(a: AllocRef, path: str) -> Result<Connection, Error> {
+    var inMem = isMemoryPath(path)
+    var openPath: str = inMem ? ":memory:" : normalizeFilePath(path)
+    if (hasNul(openPath)) return .Err(dbErr(a, "database path contains NUL byte"))
+    var zpath = try bufFromStr(a, openPath)
+    var cpath = match zpath.asCStr() {
+      .Ok(p) => p,
+      .Err(_) => { return .Err(dbOom(a)) },
+    }
+
+    var flags: i32 = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX
+    if (inMem) {
+      flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_NOMUTEX
+    }
+    var db: *void = nullptr
+    var rc = unsafe { sqlite3_open_v2(cpath, &mut db, flags, nullptr) }
+    var conn: Connection = {
+      ._db = db,
+      ._alloc = a,
+      ._stmtCap = DEFAULT_STMT_CACHE_CAPACITY,
+      ._stmtTick = 0,
+      ._stmtKeys = Vec<ByteBuf>.new(a),
+      ._stmtPtrs = Vec<*void>.new(a),
+      ._stmtUsed = Vec<u64>.new(a),
+      ._stmtIndex = HashMap<str, usize>.new(a),
+      .cacheHits = 0,
+      .cacheMisses = 0,
+    }
+    if (rc != SQLITE_OK) {
+      return .Err(dbErrCode(a, db, rc))
+    }
+    _ = unsafe { sqlite3_extended_result_codes(db, 1) }
+    try conn.busyTimeout(DEFAULT_BUSY_TIMEOUT_MS)
+    if (inMem) {
+      try conn.exec("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
+    } else {
+      try conn.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+    }
+    return .Ok(conn)
+  }
+
+  pub fn openMemory(a: AllocRef) -> Result<Connection, Error> {
+    return Connection.open(a, ":memory:")
+  }
+
+  pub fn openFullMutex(a: AllocRef, path: str) -> Result<Connection, Error> {
+    var inMem = isMemoryPath(path)
+    var openPath: str = inMem ? ":memory:" : normalizeFilePath(path)
+    if (hasNul(openPath)) return .Err(dbErr(a, "database path contains NUL byte"))
+    var zpath = try bufFromStr(a, openPath)
+    var cpath = match zpath.asCStr() {
+      .Ok(p) => p,
+      .Err(_) => { return .Err(dbOom(a)) },
+    }
+    var flags: i32 = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+    if (inMem) {
+      flags = flags | SQLITE_OPEN_MEMORY
+    }
+    var db: *void = nullptr
+    var rc = unsafe { sqlite3_open_v2(cpath, &mut db, flags, nullptr) }
+    var conn: Connection = {
+      ._db = db,
+      ._alloc = a,
+      ._stmtCap = DEFAULT_STMT_CACHE_CAPACITY,
+      ._stmtTick = 0,
+      ._stmtKeys = Vec<ByteBuf>.new(a),
+      ._stmtPtrs = Vec<*void>.new(a),
+      ._stmtUsed = Vec<u64>.new(a),
+      ._stmtIndex = HashMap<str, usize>.new(a),
+      .cacheHits = 0,
+      .cacheMisses = 0,
+    }
+    if (rc != SQLITE_OK) {
+      return .Err(dbErrCode(a, db, rc))
+    }
+    _ = unsafe { sqlite3_extended_result_codes(db, 1) }
+    try conn.busyTimeout(DEFAULT_BUSY_TIMEOUT_MS)
+    if (inMem) {
+      try conn.exec("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
+    } else {
+      try conn.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+    }
+    return .Ok(conn)
+  }
+
+  pub fn setStatementCacheCapacity(self: &mut Self, cap: usize) {
+    self._stmtCap = cap
+    if (cap == 0) {
+      self.clearStatementCache()
+    }
+  }
+
+  pub fn cachedStatementCount(self: &Self) -> usize {
+    return self._stmtIndex.len()
+  }
+
+  pub fn clearStatementCache(self: &mut Self) {
+    self._stmtIndex.clear()
+    var i: usize = 0
+    while (i < self._stmtPtrs.len()) {
+      var p = *self._stmtPtrs.at(i)
+      if (p != nullptr) {
+        unsafe { _ = sqlite3_finalize(p) }
+      }
+      i = i + 1
+    }
+    self._stmtPtrs.clear()
+    self._stmtUsed.clear()
+    self._stmtKeys.clear()
+  }
+
+  pub fn alloc(self: &Self) -> AllocRef {
+    return self._alloc
+  }
+
+  pub fn busyTimeout(self: &Self, ms: i32) -> Result<bool, Error> {
+    var rc = unsafe { sqlite3_busy_timeout(self._db, ms) }
+    if (rc != SQLITE_OK) return .Err(dbErrCode(self._alloc, self._db, rc))
+    return .Ok(true)
+  }
+
+  pub fn exec(self: &Self, sql: str) -> Result<bool, Error> {
+    if (sql.len == 0) return .Ok(true)
+    if (hasNul(sql)) return .Err(dbErr(self._alloc, "SQL contains NUL byte"))
+    var zsql = try bufFromStr(self._alloc, sql)
+    var csql = match zsql.asCStr() {
+      .Ok(p) => p,
+      .Err(_) => { return .Err(dbOom(self._alloc)) },
+    }
+    var errPtr: *u8 = nullptr
+    var rc = unsafe { sqlite3_exec(self._db, csql, nullptr, nullptr, &mut errPtr) }
+    if (errPtr != nullptr) {
+      unsafe { sqlite3_free(@cast<*void>(errPtr)) }
+    }
+    if (rc != SQLITE_OK) return .Err(dbErrCode(self._alloc, self._db, rc))
+    return .Ok(true)
+  }
+
+  pub fn changes(self: &Self) -> i64 {
+    return unsafe { sqlite3_changes64(self._db) }
+  }
+
+  pub fn totalChanges(self: &Self) -> i64 {
+    return unsafe { sqlite3_total_changes64(self._db) }
+  }
+
+  pub fn lastInsertRowId(self: &Self) -> i64 {
+    return unsafe { sqlite3_last_insert_rowid(self._db) }
+  }
+
+  pub fn isAutocommit(self: &Self) -> bool {
+    return unsafe { sqlite3_get_autocommit(self._db) != 0 }
+  }
+
+  pub fn begin(self: &Self) -> Result<bool, Error> {
+    return self.exec("BEGIN")
+  }
+
+  pub fn beginImmediate(self: &Self) -> Result<bool, Error> {
+    return self.exec("BEGIN IMMEDIATE")
+  }
+
+  pub fn commit(self: &Self) -> Result<bool, Error> {
+    return self.exec("COMMIT")
+  }
+
+  pub fn rollback(self: &Self) -> Result<bool, Error> {
+    return self.exec("ROLLBACK")
+  }
+
+  pub fn beginTx<'a>(self: &'a mut Self) -> Result<Transaction<'a>, Error> {
+    try self.begin()
+    return .Ok(Transaction { .conn = self, .active = true })
+  }
+
+  fn prepareRaw(self: &Self, sql: str, persistent: bool) -> Result<*void, Error> {
+    if (sql.len == 0) return .Err(dbErr(self._alloc, "SQL statement is empty"))
+    if (hasNul(sql)) return .Err(dbErr(self._alloc, "SQL statement contains NUL byte"))
+    if (sql.len > 2147483647) return .Err(dbErr(self._alloc, "SQL statement exceeds i32 length"))
+    var stmt: *void = nullptr
+    var tail: *const u8 = nullptr
+    var flags: u32 = persistent ? SQLITE_PREPARE_PERSISTENT : 0
+    var rc = unsafe {
+      sqlite3_prepare_v3(self._db, sql.ptr, @cast<i32>(sql.len), flags, &mut stmt, &mut tail)
+    }
+    if (rc != SQLITE_OK) return .Err(dbErrCode(self._alloc, self._db, rc))
+    if (stmt == nullptr) return .Err(dbErr(self._alloc, "SQL statement is empty"))
+    var consumed = unsafe { @cast<usize>(tail) - @cast<usize>(sql.ptr) }
+    if (consumed > sql.len || text.trimAscii(sql[consumed..sql.len]).len != 0) {
+      unsafe { _ = sqlite3_finalize(stmt) }
+      return .Err(dbErr(self._alloc, "SQL contains multiple statements; use exec() for scripts"))
+    }
+    return .Ok(stmt)
+  }
+
+  // Returns (stmt, fromCache). If fromCache is true, caller must reset + clearBindings instead of finalize.
+  fn acquireStmt(self: &mut Self, sql: str) -> Result<*void, Error> {
+    if (self._stmtCap == 0) {
+      self.cacheMisses = self.cacheMisses + 1
+      return self.prepareRaw(sql, false)
+    }
+    if let .Some(slotPtr) = self._stmtIndex.get(&sql) {
+      var idx = *slotPtr
+      self._stmtTick = self._stmtTick + 1
+      match self._stmtUsed.getMut(idx) {
+        .Some(t) => { *t = self._stmtTick },
+        .None => {},
+      }
+      self.cacheHits = self.cacheHits + 1
+      return .Ok(*self._stmtPtrs.at(idx))
+    }
+    self.cacheMisses = self.cacheMisses + 1
+    var stmt = try self.prepareRaw(sql, true)
+    var keyBuf = match bufFromStr(self._alloc, sql) {
+      .Ok(b) => b,
+      .Err(e) => {
+        unsafe { _ = sqlite3_finalize(stmt) }
+        return .Err(e)
+      },
+    }
+    self._stmtTick = self._stmtTick + 1
+    if (self._stmtKeys.len() < self._stmtCap) {
+      var idx = self._stmtKeys.len()
+      match self._stmtKeys.push(keyBuf) {
+        .Ok(_) => {},
+        .Err(_) => {
+          unsafe { _ = sqlite3_finalize(stmt) }
+          return .Err(dbOom(self._alloc))
+        },
+      }
+      match self._stmtPtrs.push(stmt) {
+        .Ok(_) => {},
+        .Err(_) => {
+          _ = self._stmtKeys.pop()
+          unsafe { _ = sqlite3_finalize(stmt) }
+          return .Err(dbOom(self._alloc))
+        },
+      }
+      match self._stmtUsed.push(self._stmtTick) {
+        .Ok(_) => {},
+        .Err(_) => {
+          _ = self._stmtPtrs.pop()
+          _ = self._stmtKeys.pop()
+          unsafe { _ = sqlite3_finalize(stmt) }
+          return .Err(dbOom(self._alloc))
+        },
+      }
+      var storedKey = self._stmtKeys.at(idx).asStr()
+      match self._stmtIndex.insert(storedKey, idx) {
+        .Ok(_) => {},
+        .Err(_) => {
+          _ = self._stmtUsed.pop()
+          _ = self._stmtPtrs.pop()
+          _ = self._stmtKeys.pop()
+          unsafe { _ = sqlite3_finalize(stmt) }
+          return .Err(dbOom(self._alloc))
+        },
+      }
+      return .Ok(stmt)
+    }
+    // Evict LRU entry.
+    var victim: usize = 0
+    var oldest: u64 = *self._stmtUsed.at(0)
+    var i: usize = 1
+    while (i < self._stmtUsed.len()) {
+      var t = *self._stmtUsed.at(i)
+      if (t < oldest) {
+        oldest = t
+        victim = i
+      }
+      i = i + 1
+    }
+    var oldKey = self._stmtKeys.at(victim).asStr()
+    _ = self._stmtIndex.remove(&oldKey)
+    var oldStmt = *self._stmtPtrs.at(victim)
+    if (oldStmt != nullptr) {
+      unsafe { _ = sqlite3_finalize(oldStmt) }
+    }
+    match self._stmtKeys.getMut(victim) {
+      .Some(slot) => { *slot = keyBuf },
+      .None => {},
+    }
+    match self._stmtPtrs.getMut(victim) {
+      .Some(slot) => { *slot = stmt },
+      .None => {},
+    }
+    match self._stmtUsed.getMut(victim) {
+      .Some(slot) => { *slot = self._stmtTick },
+      .None => {},
+    }
+    var newKey = self._stmtKeys.at(victim).asStr()
+    match self._stmtIndex.insert(newKey, victim) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(dbOom(self._alloc)) },
+    }
+    return .Ok(stmt)
+  }
+
+  fn releaseStmt(self: &Self, stmt: *void) {
+    if (self._stmtCap == 0) {
+      unsafe { _ = sqlite3_finalize(stmt) }
+    } else {
+      unsafe {
+        _ = sqlite3_reset(stmt)
+        _ = sqlite3_clear_bindings(stmt)
+      }
+    }
+  }
+
+  fn bindAll(self: &Self, stmt: *void, params: &[DbValue]) -> Result<bool, Error> {
+    var expected = unsafe { sqlite3_bind_parameter_count(stmt) }
+    if (@cast<usize>(expected) != params.len) {
+      return .Err(dbErr(self._alloc, "SQL parameter count mismatch"))
+    }
+    var i: usize = 0
+    while (i < params.len) {
+      try bindParam(self._alloc, self._db, stmt, @cast<i32>(i + 1), &params[i])
+      i = i + 1
+    }
+    return .Ok(true)
+  }
+
+  pub fn query(self: &mut Self, a: AllocRef, sql: str, params: &[DbValue]) -> Result<Vec<Row>, Error> {
+    var stmt = try self.acquireStmt(sql)
+    match self.bindAll(stmt, params) {
+      .Ok(_) => {},
+      .Err(e) => {
+        self.releaseStmt(stmt)
+        return .Err(e)
+      },
+    }
+    var rows = Vec<Row>.new(a)
+    var colCount = unsafe { sqlite3_column_count(stmt) }
+    while (true) {
+      var rc = unsafe { sqlite3_step(stmt) }
+      if (rc == SQLITE_ROW) {
+        var row = match extractRow(a, self._db, stmt, colCount) {
+          .Ok(r) => r,
+          .Err(e) => {
+            self.releaseStmt(stmt)
+            return .Err(e)
+          },
+        }
+        match rows.push(row) {
+          .Ok(_) => {},
+          .Err(_) => {
+            self.releaseStmt(stmt)
+            return .Err(dbOom(a))
+          },
+        }
+      } else if (rc == SQLITE_DONE) {
+        break
+      } else {
+        var err = dbErrCode(a, self._db, rc)
+        self.releaseStmt(stmt)
+        return .Err(err)
+      }
+    }
+    self.releaseStmt(stmt)
+    return .Ok(rows)
+  }
+
+  pub fn queryOne(self: &mut Self, a: AllocRef, sql: str, params: &[DbValue]) -> Result<Option<Row>, Error> {
+    var stmt = try self.acquireStmt(sql)
+    match self.bindAll(stmt, params) {
+      .Ok(_) => {},
+      .Err(e) => {
+        self.releaseStmt(stmt)
+        return .Err(e)
+      },
+    }
+    var rc = unsafe { sqlite3_step(stmt) }
+    if (rc == SQLITE_ROW) {
+      var colCount = unsafe { sqlite3_column_count(stmt) }
+      var row = match extractRow(a, self._db, stmt, colCount) {
+        .Ok(r) => r,
+        .Err(e) => {
+          self.releaseStmt(stmt)
+          return .Err(e)
+        },
+      }
+      self.releaseStmt(stmt)
+      return .Ok(.Some(row))
+    }
+    if (rc == SQLITE_DONE) {
+      self.releaseStmt(stmt)
+      return .Ok(.None)
+    }
+    var err = dbErrCode(a, self._db, rc)
+    self.releaseStmt(stmt)
+    return .Err(err)
+  }
+
+  pub fn execute(self: &mut Self, sql: str, params: &[DbValue]) -> Result<i64, Error> {
+    var stmt = try self.acquireStmt(sql)
+    match self.bindAll(stmt, params) {
+      .Ok(_) => {},
+      .Err(e) => {
+        self.releaseStmt(stmt)
+        return .Err(e)
+      },
+    }
+    var readonly = unsafe { sqlite3_stmt_readonly(stmt) != 0 }
+    while (true) {
+      var rc = unsafe { sqlite3_step(stmt) }
+      if (rc == SQLITE_ROW) {
+        continue
+      } else if (rc == SQLITE_DONE) {
+        break
+      } else {
+        var err = dbErrCode(self._alloc, self._db, rc)
+        self.releaseStmt(stmt)
+        return .Err(err)
+      }
+    }
+    var changed: i64 = readonly ? 0 : self.changes()
+    self.releaseStmt(stmt)
+    return .Ok(changed)
+  }
+}
+
+impl<'a> Drop for Transaction<'a> {
+  fn drop(self: &mut Self) {
+    if (self.active) {
+      var sql: str = "ROLLBACK\0"
+      unsafe { _ = sqlite3_exec(self.conn._db, sql.ptr, nullptr, nullptr, nullptr) }
+      self.active = false
+    }
+  }
+}
+
+impl<'a> Transaction<'a> {
+  pub fn on(self: &Self) -> &Connection {
+    return self.conn
+  }
+
+  pub fn onMut(self: &mut Self) -> &mut Connection {
+    return self.conn
+  }
+
+  pub fn commit(self: &mut Self) -> Result<bool, Error> {
+    if (!self.active) return .Err(dbErr(self.conn._alloc, "transaction already finished"))
+    try self.conn.commit()
+    self.active = false
+    return .Ok(true)
+  }
+
+  pub fn rollback(self: &mut Self) -> Result<bool, Error> {
+    if (!self.active) return .Err(dbErr(self.conn._alloc, "transaction already finished"))
+    try self.conn.rollback()
+    self.active = false
+    return .Ok(true)
+  }
+}
+
+// --- Thread-aware Database Pool ---
+// :memory: shares one Arc<Mutex<Connection>> across all callers.
+// File DBs open one SQLITE_OPEN_NOMUTEX Connection per worker thread (keyed by pthread_self()).
+pub owned struct WorkerConn {
+  pub threadId: u64,
+  pub conn: Arc<Mutex<Connection>>,
+}
+
+pub owned struct Database {
+  _alloc: SyncAllocRef,
+  _path: ByteBuf,
+  _isMemory: bool,
+  _memConn: Option<Arc<Mutex<Connection>>>,
+  _workers: Mutex<Vec<WorkerConn>>,
+}
+
+unsafe impl Send for Database {}
+unsafe impl Sync for Database {}
+
+impl Database {
+  pub fn open(syncAlloc: SyncAllocRef, path: str) -> Result<Database, Error> {
+    var a = syncAlloc.asAllocRef()
+    var inMem = isMemoryPath(path)
+    var pathBuf = try bufFromStr(a, inMem ? ":memory:" : normalizeFilePath(path))
+    var memOpt: Option<Arc<Mutex<Connection>>> = .None
+    if (inMem) {
+      var c = try Connection.open(a, ":memory:")
+      var arc = match Arc<Mutex<Connection>>.new(syncAlloc, Mutex<Connection>.new(c)) {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(dbOom(a)) },
+      }
+      memOpt = .Some(arc)
+    }
+    var db: Database = {
+      ._alloc = syncAlloc,
+      ._path = pathBuf,
+      ._isMemory = inMem,
+      ._memConn = memOpt,
+      ._workers = Mutex<Vec<WorkerConn>>.new(Vec<WorkerConn>.new(a)),
+    }
+    return .Ok(db)
+  }
+
+  pub fn isMemory(self: &Self) -> bool {
+    return self._isMemory
+  }
+
+  pub fn path(self: &Self) -> str {
+    return self._path.asStr()
+  }
+
+  pub fn connection(self: &Self) -> Result<Arc<Mutex<Connection>>, Error> {
+    match &self._memConn {
+      .Some(arc) => { return .Ok(arc.clone()) },
+      .None => {},
+    }
+    var tid = currentThreadId()
+    var guard = self._workers.lock()
+    var list = guard.getMut()
+    var i: usize = 0
+    while (i < list.len()) {
+      var entry = list.at(i)
+      if (entry.threadId == tid) {
+        return .Ok(entry.conn.clone())
+      }
+      i = i + 1
+    }
+    var a = self._alloc.asAllocRef()
+    var conn = try Connection.open(a, self._path.asStr())
+    var arc = match Arc<Mutex<Connection>>.new(self._alloc, Mutex<Connection>.new(conn)) {
+      .Ok(v) => v,
+      .Err(_) => { return .Err(dbOom(a)) },
+    }
+    var wc: WorkerConn = { .threadId = tid, .conn = arc.clone() }
+    match list.push(wc) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(dbOom(a)) },
+    }
+    return .Ok(arc)
+  }
+
+  pub fn exec(self: &Self, sql: str) -> Result<bool, Error> {
+    var arc = try self.connection()
+    var guard = arc.get().lock()
+    return guard.get().exec(sql)
+  }
+
+  pub fn query(self: &Self, a: AllocRef, sql: str, params: &[DbValue]) -> Result<Vec<Row>, Error> {
+    var arc = try self.connection()
+    var guard = arc.get().lock()
+    return guard.getMut().query(a, sql, params)
+  }
+
+  pub fn queryOne(self: &Self, a: AllocRef, sql: str, params: &[DbValue]) -> Result<Option<Row>, Error> {
+    var arc = try self.connection()
+    var guard = arc.get().lock()
+    return guard.getMut().queryOne(a, sql, params)
+  }
+
+  pub fn execute(self: &Self, sql: str, params: &[DbValue]) -> Result<i64, Error> {
+    var arc = try self.connection()
+    var guard = arc.get().lock()
+    return guard.getMut().execute(sql, params)
+  }
+
+  pub fn lastInsertRowId(self: &Self) -> Result<i64, Error> {
+    var arc = try self.connection()
+    var guard = arc.get().lock()
+    return .Ok(guard.get().lastInsertRowId())
+  }
+}

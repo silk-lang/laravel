@@ -1,0 +1,14 @@
+import std.build
+
+fn configure(project: &mut build.Build) -> i32 {
+  var link: [1]str = { "-lsqlite3" }
+  static if (Target.os == TargetOs.Linux) { link[0] = "-l:libsqlite3.so.0" }
+  if let .Err(_) = project.addExe({ .name = "journal", .entry = "src/main.silk", .linkFlags = link }) { return 1 }
+  if let .Err(_) = project.addExe({ .name = "journal-release", .entry = "src/main.silk", .opt = .O2, .linkFlags = link }) { return 1 }
+  if let .Err(_) = project.addTest({ .name = "tests", .entry = "src/tests.silk", .linkFlags = link }) { return 1 }
+  return 0
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  return build.runMain(argc, argv, configure)
+}

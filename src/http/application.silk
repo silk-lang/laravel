@@ -1,0 +1,327 @@
+// Application wrapper binding `Container` + `Kernel` to both deterministic
+// in-process dispatch, for tests, and a multi-threaded HTTP server that stops
+// cleanly on SIGTERM and SIGINT.
+import std.collections { ByteBuf, Vec }
+import std.http.head { Header, HttpError }
+import std.http.serve {
+  Handler, Options,
+  Request as ServeRequest, Response as ServeResponse,
+  Server, Stop,
+}
+import std.io
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.net { Endpoint }
+import std.os.fs as fs
+import std.os.signal_watch { SIGINT, SIGTERM, SignalWatch }
+import std.os.thread as os_thread { PollFd, POLLIN }
+import std.sync.arc { Arc }
+import std.thread
+import std.time
+import core.container { Container }
+import core.context { Context }
+import core.error { AppError, Error }
+import core.str { StrPair }
+import http.kernel { Kernel }
+import http.request { DEFAULT_MAX_BODY_BYTES, Request }
+import http.response { Response }
+
+pub owned struct Application {
+  pub syncAlloc: SyncAllocRef,
+  pub container: Arc<Container>,
+  pub kernel: Arc<Kernel>,
+}
+
+unsafe impl Send for Application {}
+unsafe impl Sync for Application {}
+
+fn copyBuf(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")),
+  }
+}
+
+pub owned struct AppWorker {
+  pub syncAlloc: SyncAllocRef,
+  pub container: Arc<Container>,
+  pub kernel: Arc<Kernel>,
+}
+
+unsafe impl Send for AppWorker {}
+
+impl Handler for AppWorker {
+  fn handle(self: &mut Self, sReq: &ServeRequest, sRes: &mut ServeResponse) -> Result<bool, HttpError> {
+    var a = self.syncAlloc.asAllocRef()
+    var headers = Vec<StrPair>.new(a)
+    var fields = sReq.headers()
+    while (true) {
+      match fields.next() {
+        .Some(h) => {
+          var k = match ByteBuf.fromStr(a, h.name) {
+            .Ok(b) => b,
+            .Err(_) => { return .Err(HttpError.OutOfMemory) },
+          }
+          var v = match ByteBuf.fromStr(a, h.value) {
+            .Ok(b) => b,
+            .Err(_) => { return .Err(HttpError.OutOfMemory) },
+          }
+          var pair: StrPair = { .key = k, .val = v }
+          if let .Err(_) = headers.push(pair) { return .Err(HttpError.OutOfMemory) }
+        },
+        .None => { break },
+      }
+    }
+    var body = match ByteBuf.fromSlice(a, sReq.body()) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(HttpError.OutOfMemory) },
+    }
+    var req = match Request.new(a, sReq.method(), sReq.target(), headers, body) {
+      .Ok(r) => r,
+      .Err(_) => {
+        var none: [0]Header = {}
+        return sRes.send(500, "Internal Server Error", none[..0], "{\"message\":\"Server Error\"}")
+      },
+    }
+    match sRes.peerAddress() {
+      .Ok(ep) => {
+        var ipBuf: [46]u8 = {}
+        match ep.ip.formatInto(ipBuf[..]) {
+          .Ok(n) => {
+            var ipStr: str = unsafe { @cast<str>(ipBuf[..n]) }
+            if let .Ok(pBuf) = ByteBuf.fromStr(a, ipStr) {
+              req.peerIp = pBuf
+            }
+            if let .Ok(cBuf) = ByteBuf.fromStr(a, ipStr) {
+              req.clientIp = cBuf
+            }
+          },
+          .Err(_) => {},
+        }
+      },
+      .Err(_) => {},
+    }
+
+    var nowSecs = match self.container.get().fixedUnixSecs {
+      .Some(ts) => ts,
+      .None => time.unixNowSecs(),
+    }
+    var ctx = match Context.new(a, self.container.clone(), nowSecs, "") {
+      .Ok(c) => c,
+      .Err(_) => { return .Err(HttpError.OutOfMemory) },
+    }
+    var res = self.kernel.get().handle(&mut req, &ctx)
+
+    var outHeaders = Vec<Header>.new(a)
+    var slice = res.headers.asSlice()
+    for (var i: usize = 0; i < slice.len; i++) {
+      var h: Header = { .name = slice[i].key.asStr(), .value = slice[i].val.asStr() }
+      if let .Err(_) = outHeaders.push(h) { return .Err(HttpError.OutOfMemory) }
+    }
+    return sRes.sendOwned(res.status, res.reason.asStr(), outHeaders.asSlice(), res.body)
+  }
+}
+
+owned struct ServerThreadArg {
+  pub server: Server,
+  pub handlers: Vec<AppWorker>,
+  pub stop: Arc<Stop>,
+  pub workerCount: usize,
+  pub doneWriteFd: i32,
+}
+
+unsafe impl Send for ServerThreadArg {}
+
+fn runServerThread(arg: ServerThreadArg) -> i32 {
+  var mutArg = arg
+  var rc: i32 = 0
+  if (mutArg.workerCount <= 1) {
+    match mutArg.server.run(&mut mutArg.handlers.asMutSlice()[0], mutArg.stop.get()) {
+      .Ok(_) => {},
+      .Err(_) => { rc = 1 },
+    }
+  } else {
+    match mutArg.server.runWorkers<AppWorker>(mutArg.handlers.asMutSlice(), mutArg.stop.get()) {
+      .Ok(_) => {},
+      .Err(_) => { rc = 1 },
+    }
+  }
+  if (mutArg.doneWriteFd >= 0) {
+    var b: u8 = 1
+    _ = unsafe { fs.write(mutArg.doneWriteFd, @cast<*const void>(&b), 1) }
+  }
+  return rc
+}
+
+fn pushEndpoint(out: &mut ByteBuf, at: Endpoint) {
+  var buf: [64]u8 = {}
+  match at.formatInto(buf[..]) {
+    .Ok(n) => { _ = out.pushStr(unsafe { @cast<str>(buf[..n]) }) },
+    .Err(_) => {},
+  }
+}
+
+impl Application {
+  pub fn new(syncAlloc: SyncAllocRef, container: Arc<Container>, kernel: Arc<Kernel>) -> Self {
+    var app: Application = {
+      .syncAlloc = syncAlloc,
+      .container = container,
+      .kernel = kernel,
+    }
+    return app
+  }
+
+  /// A context outside a request, for tests and scripts that need the services.
+  pub fn context(self: &Self, unixSecs: u64) -> Result<Context, Error> {
+    var a = self.syncAlloc.asAllocRef()
+    return match Context.new(a, self.container.clone(), unixSecs, "") {
+      .Ok(c) => .Ok(c),
+      .Err(e) => .Err(Error.fromAlloc(a, e)),
+    }
+  }
+
+  pub fn dispatchWithTime(self: &Self, a: AllocRef, req: &mut Request, unixSecs: u64) -> Response {
+    var ctx = match Context.new(a, self.container.clone(), unixSecs, "") {
+      .Ok(c) => c,
+      .Err(_) => { return Response.fatal500(a) },
+    }
+    return self.kernel.get().handle(req, &ctx)
+  }
+
+  pub fn dispatch(self: &Self, a: AllocRef, req: &mut Request) -> Response {
+    var nowSecs = match self.container.get().fixedUnixSecs {
+      .Some(ts) => ts,
+      .None => time.unixNowSecs(),
+    }
+    return self.dispatchWithTime(a, req, nowSecs)
+  }
+
+  /// Listens on `at`, prints the address, and serves HTTP/1.1 with `threads` workers
+  /// until SIGTERM or SIGINT. Port 0 picks a free port.
+  pub fn serve(self: &Self, at: Endpoint, threads: usize) -> Result<bool, Error> {
+    var a = self.syncAlloc.asAllocRef()
+    var workerCount: usize = threads < 1 ? 1 : threads
+
+    // Open SignalWatch and block SIGTERM/SIGINT on the main thread BEFORE
+    // spawning worker threads so every worker inherits the blocked signal mask.
+    var watchOpt: Option<SignalWatch> = .None
+    match SignalWatch.open() {
+      .Ok(w) => {
+        var mutW = w
+        _ = mutW.add(SIGTERM)
+        _ = mutW.add(SIGINT)
+        watchOpt = .Some(mutW)
+      },
+      .Err(_) => {},
+    }
+
+    var options = Options.defaults()
+    options.maxBody = DEFAULT_MAX_BODY_BYTES
+    options.http2 = false
+    options.date = true
+
+    var server = match Server.bind(self.syncAlloc, at, workerCount, options) {
+      .Ok(s) => s,
+      .Err(_) => {
+        var msg = ByteBuf.new(a)
+        _ = msg.pushStr("can't listen on ")
+        pushEndpoint(&mut msg, at)
+        return .Err(Error.internal(a, msg.asStr()))
+      },
+    }
+    var bound = match server.localAddress() { .Ok(ep) => ep, .Err(_) => at }
+
+    var handlers = Vec<AppWorker>.new(a)
+    for (var i: usize = 0; i < workerCount; i++) {
+      var w: AppWorker = {
+        .syncAlloc = self.syncAlloc,
+        .container = self.container.clone(),
+        .kernel = self.kernel.clone(),
+      }
+      if let .Err(_) = handlers.push(w) {
+        return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory"))
+      }
+    }
+
+    var stopArc = match Arc<Stop>.new(self.syncAlloc, Stop.new()) {
+      .Ok(s) => s,
+      .Err(_) => { return .Err(Error.fromKind(a, AppError.OutOfMemory, "out of memory")) },
+    }
+
+    var pipeFds: [2]i32 = { -1, -1 }
+    var hasPipe = false
+    static if (Target.os == TargetOs.Linux) {
+      if (unsafe { os_thread.pipe2(&mut pipeFds[0], os_thread.O_NONBLOCK | os_thread.O_CLOEXEC) } == 0) {
+        hasPipe = true
+      }
+    }
+
+    var line = ByteBuf.new(a)
+    _ = line.pushStr("Server running on http://")
+    pushEndpoint(&mut line, bound)
+    io.println(line.asStr())
+
+    var arg: ServerThreadArg = {
+      .server = server,
+      .handlers = handlers,
+      .stop = stopArc.clone(),
+      .workerCount = workerCount,
+      .doneWriteFd = hasPipe ? pipeFds[1] : -1,
+    }
+
+    var joinRes = thread.spawnWith<ServerThreadArg, i32>(self.syncAlloc, arg, runServerThread)
+    var handle = match joinRes {
+      .Ok(h) => h,
+      .Err(_) => {
+        if (hasPipe) {
+          _ = unsafe { fs.close(pipeFds[0]) }
+          _ = unsafe { fs.close(pipeFds[1]) }
+        }
+        return .Err(Error.internal(a, "failed to spawn server thread"))
+      },
+    }
+
+    // Wait on SIGTERM/SIGINT or server exit pipe on the main thread.
+    match &mut watchOpt {
+      .Some(w) => {
+        var fds: [2]PollFd = {
+          { .fd = w.descriptor(), .events = POLLIN, .revents = 0 },
+          { .fd = hasPipe ? pipeFds[0] : -1, .events = POLLIN, .revents = 0 },
+        }
+        var nfds: u64 = hasPipe ? 2 : 1
+        while (true) {
+          fds[0].revents = 0
+          fds[1].revents = 0
+          var pr = unsafe { os_thread.poll(&mut fds[0], nfds, -1) }
+          if (pr < 0) {
+            if (unsafe { fs.errno() } == os_thread.EINTR) continue
+            break
+          }
+          if ((fds[0].revents & POLLIN) != 0) {
+            var sigs: [4]i32 = { 0, 0, 0, 0 }
+            _ = w.read(sigs[..])
+            stopArc.get().request()
+            break
+          }
+          if (hasPipe && (fds[1].revents & POLLIN) != 0) {
+            break
+          }
+        }
+      },
+      .None => {},
+    }
+
+    var rc: i32 = 0
+    match handle.join() {
+      .Ok(code) => { rc = code },
+      .Err(_) => { rc = 1 },
+    }
+    if (hasPipe) {
+      _ = unsafe { fs.close(pipeFds[0]) }
+      _ = unsafe { fs.close(pipeFds[1]) }
+    }
+    if (rc != 0) {
+      return .Err(Error.internal(a, "HTTP server exited with error"))
+    }
+    return .Ok(true)
+  }
+}

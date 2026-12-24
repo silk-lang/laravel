@@ -1,0 +1,90 @@
+// Runs schema migrations once each and records them in the `migrations` table.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.text
+import core.error { Error }
+import database { Connection, DbValue, QueryBuilder, SortDir, quoteIdentSegment }
+
+pub struct Migration {
+  /// Recorded in the database. Never change it after a release.
+  pub name: str<'static>,
+  pub up: *fn(AllocRef, &Connection) -> Result<bool, Error>,
+}
+
+fn applied(a: AllocRef, conn: &mut Connection) -> Result<Vec<ByteBuf>, Error> {
+  _ = try conn.exec("CREATE TABLE IF NOT EXISTS \"migrations\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"migration\" TEXT NOT NULL UNIQUE)")
+  var qb = try QueryBuilder.table(a, "migrations")
+  _ = try qb.orderBy("id", SortDir.Asc)
+  var rows = try qb.get(a, conn)
+  var out = Vec<ByteBuf>.new(a)
+  for (var i: usize = 0; i < rows.len(); i++) {
+    var name = match rows.at(i).getStr("migration") { .Some(s) => s, .None => "" }
+    var copy = match ByteBuf.fromStr(a, name) { .Ok(b) => b, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    if let .Err(e) = out.push(copy) { return .Err(Error.fromAlloc(a, e)) }
+  }
+  return .Ok(out)
+}
+
+fn contains(names: &Vec<ByteBuf>, wanted: str) -> bool {
+  for (var i: usize = 0; i < names.len(); i++) {
+    if (text.eq(names.at(i).asStr(), wanted)) return true
+  }
+  return false
+}
+
+/// The names of the migrations that haven't run yet, in order.
+pub fn pending(a: AllocRef, conn: &mut Connection, all: []const Migration) -> Result<Vec<str<'static>>, Error> {
+  var done = try applied(a, conn)
+  var out = Vec<str<'static>>.new(a)
+  for (var i: usize = 0; i < all.len; i++) {
+    if (!contains(&done, all[i].name)) {
+      if let .Err(e) = out.push(all[i].name) { return .Err(Error.fromAlloc(a, e)) }
+    }
+  }
+  return .Ok(out)
+}
+
+/// Runs the migrations that haven't run yet and returns their names. Each one and its
+/// record are a single transaction, so a failed migration leaves nothing behind.
+pub fn migrate(a: AllocRef, conn: &mut Connection, all: []const Migration) -> Result<Vec<str<'static>>, Error> {
+  var done = try applied(a, conn)
+  var out = Vec<str<'static>>.new(a)
+  for (var i: usize = 0; i < all.len; i++) {
+    if (contains(&done, all[i].name)) continue
+    var tx = try conn.beginTx()
+    _ = try all[i].up(a, tx.on())
+    var record = try QueryBuilder.table(a, "migrations")
+    _ = try record.setStr("migration", all[i].name)
+    _ = try record.insert(a, tx.onMut())
+    _ = try tx.commit()
+    if let .Err(e) = out.push(all[i].name) { return .Err(Error.fromAlloc(a, e)) }
+  }
+  return .Ok(out)
+}
+
+/// Drops every table.
+pub fn dropAllTables(a: AllocRef, conn: &mut Connection) -> Result<bool, Error> {
+  var none: [0]DbValue = {}
+  var rows = try conn.query(a, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", none[..0])
+  conn.clearStatementCache()
+  _ = try conn.exec("PRAGMA foreign_keys = OFF")
+  var result: Result<bool, Error> = .Ok(true)
+  for (var i: usize = 0; i < rows.len(); i++) {
+    var sql = ByteBuf.new(a)
+    _ = sql.pushStr("DROP TABLE ")
+    match rows.at(i).getStr("name") {
+      .Some(n) => { _ = try quoteIdentSegment(a, &mut sql, n) },
+      .None => { continue },
+    }
+    match conn.exec(sql.asStr()) {
+      .Ok(_) => {},
+      .Err(e) => {
+        result = .Err(e)
+        break
+      },
+    }
+  }
+  _ = try conn.exec("PRAGMA foreign_keys = ON")
+  return result
+}

@@ -1,0 +1,194 @@
+// GCRA RateLimiter backed by MemoryStore, matching upstream crates/cache/src/rate_limit.rs.
+import std.crypto.sha2 { Sha256 }
+import std.encoding.hex as hex
+import std.sync.arc { Arc }
+import std.text { parseU64 }
+import cache.store { MemoryStore }
+
+const NS_PER_SEC: u64 = 1000000000u64
+const CAS_TRIES: u32 = 100
+
+pub struct RateLimitResult {
+  pub allowed: bool,
+  pub limit: u32,
+  pub remaining: u32,
+  pub retryAfterSecs: u64,
+}
+
+fn formatBucketKey(key: str, out: &mut [43]u8) {
+  var prefix: str = "rate_limit:"
+  for (var i: usize = 0; i < 11; i++) {
+    (*out)[i] = prefix[i]
+  }
+  var digest = Sha256.hash(key)
+  var bytes = digest.asBytes()
+  _ = hex.encode(bytes[..16], (*out)[11..43])
+}
+
+fn formatU64(v: u64, out: &mut [20]u8) -> usize {
+  if (v == 0) {
+    (*out)[0] = '0'
+    return 1usize
+  }
+  var tmp: [20]u8 = {}
+  var n: usize = 0
+  var cur = v
+  while (cur > 0) {
+    tmp[n] = @cast<u8>('0' + (cur % 10u64))
+    cur /= 10u64
+    n += 1
+  }
+  for (var i: usize = 0; i < n; i++) {
+    (*out)[i] = tmp[n - 1 - i]
+  }
+  return n
+}
+
+fn satAdd(a: u64, b: u64) -> u64 {
+  if (b > (~0u64) - a) {
+    return ~0u64
+  }
+  return a + b
+}
+
+fn satSub(a: u64, b: u64) -> u64 {
+  if (b > a) {
+    return 0u64
+  }
+  return a - b
+}
+
+fn satMul(a: u64, b: u64) -> u64 {
+  if (a == 0 || b == 0) {
+    return 0u64
+  }
+  if (a > (~0u64) / b) {
+    return ~0u64
+  }
+  return a * b
+}
+
+fn divCeilU64(num: u64, den: u64) -> u64 {
+  var q = num / den
+  if (num % den != 0) {
+    return satAdd(q, 1u64)
+  }
+  return q
+}
+
+pub owned struct RateLimiter {
+  store: Arc<MemoryStore>,
+}
+
+impl RateLimiter {
+  pub fn new(store: Arc<MemoryStore>) -> RateLimiter {
+    return RateLimiter { .store = store }
+  }
+
+  fn runGcra(self: &Self, key: str, maxAttempts: u32, windowSecs: u64, nowSecs: u64, consume: bool) -> RateLimitResult {
+    var limit = (maxAttempts == 0) ? 1u32 : maxAttempts
+    var spanSecs = (windowSecs == 0) ? 1u64 : windowSecs
+    var spanNs = satMul(spanSecs, NS_PER_SEC)
+    var intervalNs = spanNs / @cast<u64>(limit)
+    if (intervalNs == 0) {
+      intervalNs = 1u64
+    }
+    var nowNs = satMul(nowSecs, NS_PER_SEC)
+    var keyBuf: [43]u8 = {}
+    formatBucketKey(key, &mut keyBuf)
+    var cacheKey: str = keyBuf[..]
+    var alloc = self.store.get().alloc.asAllocRef()
+
+    for (var attempt: u32 = 0; attempt < CAS_TRIES; attempt++) {
+      var storedOpt = self.store.get().get(alloc, cacheKey, nowSecs)
+      var hasStored = false
+      var storedNs: u64 = 0
+      var curStrBuf: [20]u8 = {}
+      var curStrLen: usize = 0
+      match storedOpt {
+        .Some(buf) => {
+          match parseU64(buf.asStr()) {
+            .Some(v) => {
+              hasStored = true
+              storedNs = v
+              curStrLen = formatU64(v, &mut curStrBuf)
+            },
+            .None => {},
+          }
+        },
+        .None => {},
+      }
+      var curStr: str = curStrBuf[..curStrLen]
+
+      var baseNs = (storedNs > nowNs) ? storedNs : nowNs
+      var fullAtNs = satAdd(baseNs, intervalNs)
+      var latestNs = satAdd(nowNs, spanNs)
+      var allowed = fullAtNs <= latestNs
+
+      if (!consume || !allowed) {
+        if (allowed) {
+          var used = satSub(storedNs, nowNs)
+          var left = satSub(spanNs, used) / intervalNs
+          var rem = (left > @cast<u64>(limit)) ? limit : @cast<u32>(left)
+          return RateLimitResult {
+            .allowed = true,
+            .limit = limit,
+            .remaining = rem,
+            .retryAfterSecs = 0u64,
+          }
+        }
+        var waitNs = satSub(fullAtNs, latestNs)
+        var retrySecs = divCeilU64(waitNs, NS_PER_SEC)
+        if (retrySecs == 0) {
+          retrySecs = 1u64
+        }
+        return RateLimitResult {
+          .allowed = false,
+          .limit = limit,
+          .remaining = 0u32,
+          .retryAfterSecs = retrySecs,
+        }
+      }
+
+      var newStrBuf: [20]u8 = {}
+      var newStrLen = formatU64(fullAtNs, &mut newStrBuf)
+      var newStr: str = newStrBuf[..newStrLen]
+      var ttlSecs = divCeilU64(satSub(fullAtNs, nowNs), NS_PER_SEC)
+      if (ttlSecs == 0) {
+        ttlSecs = 1u64
+      }
+      if (self.store.get().compareAndSwap(cacheKey, hasStored, curStr, newStr, ttlSecs, nowSecs)) {
+        var used = satSub(fullAtNs, nowNs)
+        var left = satSub(spanNs, used) / intervalNs
+        var rem = (left > @cast<u64>(limit)) ? limit : @cast<u32>(left)
+        return RateLimitResult {
+          .allowed = true,
+          .limit = limit,
+          .remaining = rem,
+          .retryAfterSecs = 0u64,
+        }
+      }
+    }
+
+    return RateLimitResult {
+      .allowed = false,
+      .limit = limit,
+      .remaining = 0u32,
+      .retryAfterSecs = 1u64,
+    }
+  }
+
+  pub fn hit(self: &Self, key: str, maxAttempts: u32, windowSecs: u64, nowSecs: u64) -> RateLimitResult {
+    return self.runGcra(key, maxAttempts, windowSecs, nowSecs, true)
+  }
+
+  pub fn check(self: &Self, key: str, maxAttempts: u32, windowSecs: u64, nowSecs: u64) -> RateLimitResult {
+    return self.runGcra(key, maxAttempts, windowSecs, nowSecs, false)
+  }
+
+  pub fn clear(self: &Self, key: str) {
+    var keyBuf: [43]u8 = {}
+    formatBucketKey(key, &mut keyBuf)
+    _ = self.store.get().forget(keyBuf[..], 0u64)
+  }
+}

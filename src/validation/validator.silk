@@ -1,0 +1,1184 @@
+// Laravel-compatible generic validation engine and 422 JSON error bag formatter.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.schema.json { JsonBufWriter }
+import std.text { eq, eqIgnoreAsciiCase, findByte, findStr, parseI64, parseUsize, trimAscii }
+import core.error { Error }
+import core.str { StrMap, isAlphaDash, isValidEmail, parseF64Simple }
+import core.json { JDoc, JKind, JNONE }
+import validation.rules { Rule, RuleKind, parseRuleList }
+
+pub owned struct FieldRule {
+  pub field: ByteBuf,
+  pub rules: Vec<Rule>,
+}
+
+pub owned struct ValidationErrors {
+  pub messages: StrMap<Vec<ByteBuf>>,
+}
+
+fn mapAlloc(a: AllocRef, r: Result<bool, AllocError>) -> Result<bool, Error> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+fn mapAllocU32(a: AllocRef, r: Result<u32, AllocError>) -> Result<u32, Error> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+fn bufFromStr(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+impl FieldRule {
+  pub fn new(a: AllocRef, field: str, spec: str) -> Result<FieldRule, Error> {
+    var name = try bufFromStr(a, field)
+    var parsed = try parseRuleList(a, spec)
+    return .Ok(FieldRule { .field = name, .rules = parsed })
+  }
+
+  pub fn fromRules(a: AllocRef, field: str, rules: Vec<Rule>) -> Result<FieldRule, Error> {
+    var name = try bufFromStr(a, field)
+    return .Ok(FieldRule { .field = name, .rules = rules })
+  }
+}
+
+impl ValidationErrors {
+  pub fn new(a: AllocRef) -> ValidationErrors {
+    return ValidationErrors { .messages = StrMap<Vec<ByteBuf>>.new(a) }
+  }
+
+  pub fn add(self: &mut Self, a: AllocRef, field: str, msg: str) -> Result<bool, Error> {
+    match self.messages.getMut(field) {
+      .Some(list) => {
+        var i: usize = 0
+        while (i < list.len()) {
+          if (eq(list.at(i).asStr(), msg)) {
+            return .Ok(false)
+          }
+          i = i + 1
+        }
+        var copy = try bufFromStr(a, msg)
+        try mapAlloc(a, list.push(copy))
+        return .Ok(true)
+      },
+      .None => {
+        var list = Vec<ByteBuf>.new(a)
+        var copy = try bufFromStr(a, msg)
+        try mapAlloc(a, list.push(copy))
+        match self.messages.insert(field, list) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+        }
+        return .Ok(true)
+      },
+    }
+  }
+
+  pub fn isEmpty(self: &Self) -> bool {
+    return self.messages.len() == 0
+  }
+
+  pub fn fieldCount(self: &Self) -> usize {
+    return self.messages.len()
+  }
+
+  pub fn totalCount(self: &Self) -> usize {
+    var total: usize = 0
+    var i: usize = 0
+    var n = self.messages.len()
+    while (i < n) {
+      match self.messages.entryAt(i) {
+        .Some(entry) => { total = total + entry.val.len() },
+        .None => {},
+      }
+      i = i + 1
+    }
+    return total
+  }
+
+  pub fn firstMessage(self: &Self) -> Option<str> {
+    var i: usize = 0
+    var n = self.messages.len()
+    while (i < n) {
+      match self.messages.entryAt(i) {
+        .Some(entry) => {
+          if (entry.val.len() > 0) {
+            return .Some(entry.val.at(0).asStr())
+          }
+        },
+        .None => {},
+      }
+      i = i + 1
+    }
+    return .None
+  }
+
+  pub fn summaryMessage(self: &Self, a: AllocRef) -> Result<ByteBuf, Error> {
+    var total = self.totalCount()
+    if (total == 0) {
+      return bufFromStr(a, "The given data was invalid.")
+    }
+    var first = match self.firstMessage() {
+      .Some(s) => s,
+      .None => { return bufFromStr(a, "The given data was invalid.") },
+    }
+    var out = try bufFromStr(a, first)
+    if (total > 1) {
+      var more = total - 1
+      try mapAlloc(a, out.pushStr(" (and "))
+      try mapAlloc(a, out.pushU64(@cast<u64>(more)))
+      if (more == 1) {
+        try mapAlloc(a, out.pushStr(" more error)"))
+      } else {
+        try mapAlloc(a, out.pushStr(" more errors)"))
+      }
+    }
+    return .Ok(out)
+  }
+}
+
+fn isBlankChar(c: u8) -> bool {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\0' || c == 0x0B
+}
+
+fn isBlankStr(s: str) -> bool {
+  var i: usize = 0
+  while (i < s.len) {
+    if (!isBlankChar(s[i])) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn isNumericStr(s: str) -> bool {
+  var t = trimAscii(s)
+  if (t.len == 0) {
+    return false
+  }
+  var i: usize = 0
+  if (t[0] == '+' || t[0] == '-') {
+    i = 1
+  }
+  if (i >= t.len) {
+    return false
+  }
+  var digits: usize = 0
+  var seenDot = false
+  while (i < t.len) {
+    var c = t[i]
+    if (c >= '0' && c <= '9') {
+      digits = digits + 1
+      i = i + 1
+    } else if (c == '.' && !seenDot) {
+      seenDot = true
+      i = i + 1
+    } else if (c == 'e' || c == 'E') {
+      if (digits == 0) {
+        return false
+      }
+      i = i + 1
+      if (i < t.len && (t[i] == '+' || t[i] == '-')) {
+        i = i + 1
+      }
+      var expDigits: usize = 0
+      while (i < t.len && t[i] >= '0' && t[i] <= '9') {
+        expDigits = expDigits + 1
+        i = i + 1
+      }
+      return expDigits > 0 && i == t.len
+    } else {
+      return false
+    }
+  }
+  return digits > 0
+}
+
+fn utf8CharCount(s: str) -> usize {
+  var count: usize = 0
+  var i: usize = 0
+  while (i < s.len) {
+    if ((s[i] & 0xC0) != 0x80) {
+      count = count + 1
+    }
+    i = i + 1
+  }
+  return count
+}
+
+fn hasNumericSegment(path: str) -> bool {
+  var start: usize = 0
+  while (start <= path.len) {
+    var seg: str = ""
+    var done = false
+    match findByte(path, '.', start) {
+      .Some(pos) => {
+        seg = path[start..pos]
+        start = pos + 1
+      },
+      .None => {
+        seg = path[start..path.len]
+        done = true
+      },
+    }
+    if (seg.len > 0) {
+      match parseUsize(seg) {
+        .Some(_) => { return true },
+        .None => {},
+      }
+    }
+    if (done) {
+      break
+    }
+  }
+  return false
+}
+
+fn displayAttribute(a: AllocRef, path: str) -> Result<ByteBuf, Error> {
+  var keepUnderscores = hasNumericSegment(path)
+  var out = match ByteBuf.withCapacity(a, path.len) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  var i: usize = 0
+  while (i < path.len) {
+    var c = path[i]
+    if (!keepUnderscores && c == '_') {
+      try mapAlloc(a, out.push(' '))
+    } else {
+      try mapAlloc(a, out.push(c))
+    }
+    i = i + 1
+  }
+  return .Ok(out)
+}
+
+fn fmtFieldMsg(a: AllocRef, attr: str, prefix: str, suffix: str) -> Result<ByteBuf, Error> {
+  var out = try bufFromStr(a, prefix)
+  try mapAlloc(a, out.pushStr(attr))
+  try mapAlloc(a, out.pushStr(suffix))
+  return .Ok(out)
+}
+
+fn fmtBoundVal(a: AllocRef, out: &mut ByteBuf, rule: &Rule, idx: usize) -> Result<bool, Error> {
+  if (rule.hasNum) {
+    var v = (idx == 0) ? rule.numA : rule.numB
+    return mapAlloc(a, out.pushI64(v))
+  }
+  if (idx < rule.values.len()) {
+    return mapAlloc(a, out.pushStr(rule.values.at(idx).asStr()))
+  }
+  return mapAlloc(a, out.push('0'))
+}
+
+fn boundAsF64(rule: &Rule, idx: usize) -> Option<f64> {
+  if (rule.hasNum) {
+    var v = (idx == 0) ? rule.numA : rule.numB
+    return .Some(@cast<f64>(v))
+  }
+  if (idx < rule.values.len()) {
+    return parseF64Simple(rule.values.at(idx).asStr())
+  }
+  return .None
+}
+
+fn isFilled(doc: &JDoc, nodeId: u32) -> bool {
+  if (nodeId == JNONE) {
+    return false
+  }
+  var k = doc.kindOf(nodeId)
+  return match k {
+    .Null => false,
+    .Str => !isBlankStr(doc.nodeStr(nodeId)),
+    .Array => doc.arrLen(nodeId) > 0,
+    .Object => doc.objLen(nodeId) > 0,
+    _ => true,
+  }
+}
+
+fn skipsOrdinaryRules(doc: &JDoc, present: bool, nodeId: u32, isNullable: bool) -> bool {
+  if (!present || nodeId == JNONE) {
+    return true
+  }
+  var k = doc.kindOf(nodeId)
+  if (isNullable && k == JKind.Null) {
+    return true
+  }
+  if (k == JKind.Str && isBlankStr(doc.nodeStr(nodeId))) {
+    return true
+  }
+  return false
+}
+
+fn isValidBoolNode(doc: &JDoc, nodeId: u32) -> bool {
+  var k = doc.kindOf(nodeId)
+  return match k {
+    .Bool => true,
+    .Int => match doc.asI64(nodeId) {
+      .Some(v) => v == 0 || v == 1,
+      .None => false,
+    },
+    .Str => {
+      var s = doc.nodeStr(nodeId)
+      return eq(s, "1") || eq(s, "0") || eq(s, "true") || eq(s, "false") ||
+        eq(s, "on") || eq(s, "off") || eq(s, "yes") || eq(s, "no")
+    },
+    _ => false,
+  }
+}
+
+fn isValidIntegerNode(doc: &JDoc, nodeId: u32) -> bool {
+  var k = doc.kindOf(nodeId)
+  return match k {
+    .Int => true,
+    .Str => match parseI64(doc.nodeStr(nodeId)) {
+      .Some(_) => true,
+      .None => false,
+    },
+    _ => false,
+  }
+}
+
+fn isValidNumericNode(doc: &JDoc, nodeId: u32) -> bool {
+  var k = doc.kindOf(nodeId)
+  return match k {
+    .Int => true,
+    .Float => true,
+    .Str => isNumericStr(doc.nodeStr(nodeId)),
+    _ => false,
+  }
+}
+
+fn nodeAsI64(doc: &JDoc, nodeId: u32) -> Option<i64> {
+  var k = doc.kindOf(nodeId)
+  return match k {
+    .Int => doc.asI64(nodeId),
+    .Str => parseI64(trimAscii(doc.nodeStr(nodeId))),
+    _ => .None,
+  }
+}
+
+fn nodeAsF64(doc: &JDoc, nodeId: u32) -> Option<f64> {
+  var k = doc.kindOf(nodeId)
+  return match k {
+    .Int => doc.asF64(nodeId),
+    .Float => doc.asF64(nodeId),
+    .Str => {
+      var s = trimAscii(doc.nodeStr(nodeId))
+      if (!isNumericStr(s)) {
+        return .None
+      }
+      return parseF64Simple(s)
+    },
+    _ => .None,
+  }
+}
+
+fn validUrlWithSchemes(s: str, schemes: &Vec<ByteBuf>) -> bool {
+  var i: usize = 0
+  while (i < s.len) {
+    var c = s[i]
+    if (c <= 0x20 || c == 0x7F || c == '\\') {
+      return false
+    }
+    i = i + 1
+  }
+  var sepPos = match findStr(s, "://", 0) {
+    .Some(p) => p,
+    .None => { return false },
+  }
+  if (sepPos == 0) {
+    return false
+  }
+  var scheme = s[0..sepPos]
+  var schemeOk = false
+  if (schemes.len() == 0) {
+    schemeOk = eqIgnoreAsciiCase(scheme, "http") || eqIgnoreAsciiCase(scheme, "https")
+  } else {
+    var si: usize = 0
+    while (si < schemes.len()) {
+      if (eqIgnoreAsciiCase(scheme, schemes.at(si).asStr())) {
+        schemeOk = true
+        break
+      }
+      si = si + 1
+    }
+  }
+  if (!schemeOk) {
+    return false
+  }
+  var rest = s[(sepPos + 3)..s.len]
+  var authEnd = rest.len
+  var j: usize = 0
+  while (j < rest.len) {
+    var ch = rest[j]
+    if (ch == '/' || ch == '?' || ch == '#') {
+      authEnd = j
+      break
+    }
+    j = j + 1
+  }
+  var authority = rest[0..authEnd]
+  if (authority.len == 0) {
+    return false
+  }
+  // Strip optional userinfo@
+  var hostPort = authority
+  var k: usize = 0
+  var lastAt: Option<usize> = .None
+  while (k < authority.len) {
+    if (authority[k] == '@') {
+      lastAt = .Some(k)
+    }
+    k = k + 1
+  }
+  match lastAt {
+    .Some(at) => { hostPort = authority[(at + 1)..authority.len] },
+    .None => {},
+  }
+  if (hostPort.len == 0) {
+    return false
+  }
+  var host = hostPort
+  if (hostPort[0] == '[') {
+    var closePos = match findByte(hostPort, ']', 1) {
+      .Some(p) => p,
+      .None => { return false },
+    }
+    if (closePos <= 1) {
+      return false
+    }
+    if (closePos + 1 < hostPort.len) {
+      if (hostPort[closePos + 1] != ':') {
+        return false
+      }
+      var portStr = hostPort[(closePos + 2)..hostPort.len]
+      if (portStr.len > 0) {
+        match parseUsize(portStr) {
+          .Some(p) => { if (p > 65535) { return false } },
+          .None => { return false },
+        }
+      }
+    }
+    return true
+  }
+  match findByte(hostPort, ':', 0) {
+    .Some(colon) => {
+      host = hostPort[0..colon]
+      var portStr = hostPort[(colon + 1)..hostPort.len]
+      if (portStr.len > 0) {
+        match parseUsize(portStr) {
+          .Some(p) => { if (p > 65535) { return false } },
+          .None => { return false },
+        }
+      }
+    },
+    .None => {},
+  }
+  if (host.len == 0) {
+    return false
+  }
+  var domain = host
+  if (domain[domain.len - 1] == '.') {
+    domain = domain[0..(domain.len - 1)]
+  }
+  if (domain.len == 0) {
+    return false
+  }
+  var labelStart: usize = 0
+  while (labelStart <= domain.len) {
+    match findByte(domain, '.', labelStart) {
+      .Some(dot) => {
+        if (dot == labelStart) {
+          return false
+        }
+        labelStart = dot + 1
+      },
+      .None => {
+        if (labelStart >= domain.len) {
+          return false
+        }
+        break
+      },
+    }
+  }
+  return true
+}
+
+fn nodeMatchesIn(a: AllocRef, doc: &JDoc, nodeId: u32, vals: &Vec<ByteBuf>) -> Result<bool, Error> {
+  var k = doc.kindOf(nodeId)
+  var i: usize = 0
+  if (k == JKind.Str) {
+    var s = doc.nodeStr(nodeId)
+    while (i < vals.len()) {
+      if (eq(s, vals.at(i).asStr())) {
+        return .Ok(true)
+      }
+      i = i + 1
+    }
+    return .Ok(false)
+  } else if (k == JKind.Int) {
+    var iv = match doc.asI64(nodeId) {
+      .Some(v) => v,
+      .None => { return .Ok(false) },
+    }
+    var tmp = ByteBuf.new(a)
+    try mapAlloc(a, tmp.pushI64(iv))
+    var s = tmp.asStr()
+    while (i < vals.len()) {
+      if (eq(s, vals.at(i).asStr())) {
+        return .Ok(true)
+      }
+      i = i + 1
+    }
+    return .Ok(false)
+  } else if (k == JKind.Float) {
+    var fv = match doc.asF64(nodeId) {
+      .Some(v) => v,
+      .None => { return .Ok(false) },
+    }
+    while (i < vals.len()) {
+      match parseF64Simple(vals.at(i).asStr()) {
+        .Some(ev) => {
+          if (fv == ev) {
+            return .Ok(true)
+          }
+        },
+        .None => {},
+      }
+      i = i + 1
+    }
+    return .Ok(false)
+  } else if (k == JKind.Bool) {
+    var bv = match doc.asBool(nodeId) {
+      .Some(v) => v,
+      .None => { return .Ok(false) },
+    }
+    while (i < vals.len()) {
+      var cand = vals.at(i).asStr()
+      if (bv && (eq(cand, "true") || eq(cand, "1"))) {
+        return .Ok(true)
+      }
+      if (!bv && (eq(cand, "false") || eq(cand, "0"))) {
+        return .Ok(true)
+      }
+      i = i + 1
+    }
+    return .Ok(false)
+  }
+  return .Ok(false)
+}
+
+fn checkMin(
+  a: AllocRef,
+  doc: &JDoc,
+  nodeId: u32,
+  rule: &Rule,
+  attr: str,
+  hasNumericRule: bool,
+  hasArrayRule: bool,
+) -> Result<Option<ByteBuf>, Error> {
+  var k = doc.kindOf(nodeId)
+  var useNumeric = hasNumericRule || k == JKind.Int || k == JKind.Float
+  var useArray = !useNumeric && (hasArrayRule || k == JKind.Array)
+  if (useNumeric) {
+    if (rule.hasNum) {
+      match nodeAsI64(doc, nodeId) {
+        .Some(iv) => {
+          if (iv < rule.numA) {
+            var m = try fmtFieldMsg(a, attr, "The ", " field must be at least ")
+            try fmtBoundVal(a, &mut m, rule, 0)
+            try mapAlloc(a, m.push('.'))
+            return .Ok(.Some(m))
+          }
+          return .Ok(.None)
+        },
+        .None => {},
+      }
+    }
+    var fv = match nodeAsF64(doc, nodeId) {
+      .Some(v) => v,
+      .None => {
+        var m = try fmtFieldMsg(a, attr, "The ", " field must be a number.")
+        return .Ok(.Some(m))
+      },
+    }
+    var lo = match boundAsF64(rule, 0) {
+      .Some(v) => v,
+      .None => {
+        var m = try fmtFieldMsg(a, attr, "The ", " field must be a number.")
+        return .Ok(.Some(m))
+      },
+    }
+    if (fv < lo) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must be at least ")
+      try fmtBoundVal(a, &mut m, rule, 0)
+      try mapAlloc(a, m.push('.'))
+      return .Ok(.Some(m))
+    }
+    return .Ok(.None)
+  }
+  if (useArray) {
+    if (k != JKind.Array && k != JKind.Object) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must be an array.")
+      return .Ok(.Some(m))
+    }
+    var count = (k == JKind.Array) ? doc.arrLen(nodeId) : doc.objLen(nodeId)
+    if (rule.hasNum && @cast<i64>(count) < rule.numA) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must have at least ")
+      try fmtBoundVal(a, &mut m, rule, 0)
+      try mapAlloc(a, m.pushStr(" items."))
+      return .Ok(.Some(m))
+    }
+    return .Ok(.None)
+  }
+  if (k != JKind.Str) {
+    var m = try fmtFieldMsg(a, attr, "The ", " field must be a string.")
+    return .Ok(.Some(m))
+  }
+  var len = utf8CharCount(doc.nodeStr(nodeId))
+  if (rule.hasNum && @cast<i64>(len) < rule.numA) {
+    var m = try fmtFieldMsg(a, attr, "The ", " field must be at least ")
+    try fmtBoundVal(a, &mut m, rule, 0)
+    try mapAlloc(a, m.pushStr(" characters."))
+    return .Ok(.Some(m))
+  }
+  return .Ok(.None)
+}
+
+fn checkMax(
+  a: AllocRef,
+  doc: &JDoc,
+  nodeId: u32,
+  rule: &Rule,
+  attr: str,
+  hasNumericRule: bool,
+  hasArrayRule: bool,
+) -> Result<Option<ByteBuf>, Error> {
+  var k = doc.kindOf(nodeId)
+  var useNumeric = hasNumericRule || k == JKind.Int || k == JKind.Float
+  var useArray = !useNumeric && (hasArrayRule || k == JKind.Array)
+  if (useNumeric) {
+    if (rule.hasNum) {
+      match nodeAsI64(doc, nodeId) {
+        .Some(iv) => {
+          if (iv > rule.numA) {
+            var m = try fmtFieldMsg(a, attr, "The ", " field must not be greater than ")
+            try fmtBoundVal(a, &mut m, rule, 0)
+            try mapAlloc(a, m.push('.'))
+            return .Ok(.Some(m))
+          }
+          return .Ok(.None)
+        },
+        .None => {},
+      }
+    }
+    var fv = match nodeAsF64(doc, nodeId) {
+      .Some(v) => v,
+      .None => {
+        var m = try fmtFieldMsg(a, attr, "The ", " field must be a number.")
+        return .Ok(.Some(m))
+      },
+    }
+    var hi = match boundAsF64(rule, 0) {
+      .Some(v) => v,
+      .None => {
+        var m = try fmtFieldMsg(a, attr, "The ", " field must be a number.")
+        return .Ok(.Some(m))
+      },
+    }
+    if (fv > hi) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must not be greater than ")
+      try fmtBoundVal(a, &mut m, rule, 0)
+      try mapAlloc(a, m.push('.'))
+      return .Ok(.Some(m))
+    }
+    return .Ok(.None)
+  }
+  if (useArray) {
+    if (k != JKind.Array && k != JKind.Object) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must be an array.")
+      return .Ok(.Some(m))
+    }
+    var count = (k == JKind.Array) ? doc.arrLen(nodeId) : doc.objLen(nodeId)
+    if (rule.hasNum && @cast<i64>(count) > rule.numA) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must not have more than ")
+      try fmtBoundVal(a, &mut m, rule, 0)
+      try mapAlloc(a, m.pushStr(" items."))
+      return .Ok(.Some(m))
+    }
+    return .Ok(.None)
+  }
+  if (k != JKind.Str) {
+    var m = try fmtFieldMsg(a, attr, "The ", " field must be a string.")
+    return .Ok(.Some(m))
+  }
+  var len = utf8CharCount(doc.nodeStr(nodeId))
+  if (rule.hasNum && @cast<i64>(len) > rule.numA) {
+    var m = try fmtFieldMsg(a, attr, "The ", " field must not be greater than ")
+    try fmtBoundVal(a, &mut m, rule, 0)
+    try mapAlloc(a, m.pushStr(" characters."))
+    return .Ok(.Some(m))
+  }
+  return .Ok(.None)
+}
+
+fn checkBetween(
+  a: AllocRef,
+  doc: &JDoc,
+  nodeId: u32,
+  rule: &Rule,
+  attr: str,
+  hasNumericRule: bool,
+  hasArrayRule: bool,
+) -> Result<Option<ByteBuf>, Error> {
+  var k = doc.kindOf(nodeId)
+  var useNumeric = hasNumericRule || k == JKind.Int || k == JKind.Float
+  var useArray = !useNumeric && (hasArrayRule || k == JKind.Array)
+  if (useNumeric) {
+    if (rule.hasNum) {
+      match nodeAsI64(doc, nodeId) {
+        .Some(iv) => {
+          if (iv < rule.numA || iv > rule.numB) {
+            var m = try fmtFieldMsg(a, attr, "The ", " field must be between ")
+            try fmtBoundVal(a, &mut m, rule, 0)
+            try mapAlloc(a, m.pushStr(" and "))
+            try fmtBoundVal(a, &mut m, rule, 1)
+            try mapAlloc(a, m.push('.'))
+            return .Ok(.Some(m))
+          }
+          return .Ok(.None)
+        },
+        .None => {},
+      }
+    }
+    var fv = match nodeAsF64(doc, nodeId) {
+      .Some(v) => v,
+      .None => {
+        var m = try fmtFieldMsg(a, attr, "The ", " field must be a number.")
+        return .Ok(.Some(m))
+      },
+    }
+    var lo = match boundAsF64(rule, 0) {
+      .Some(v) => v,
+      .None => {
+        var m = try fmtFieldMsg(a, attr, "The ", " field must be a number.")
+        return .Ok(.Some(m))
+      },
+    }
+    var hi = match boundAsF64(rule, 1) {
+      .Some(v) => v,
+      .None => {
+        var m = try fmtFieldMsg(a, attr, "The ", " field must be a number.")
+        return .Ok(.Some(m))
+      },
+    }
+    if (fv < lo || fv > hi) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must be between ")
+      try fmtBoundVal(a, &mut m, rule, 0)
+      try mapAlloc(a, m.pushStr(" and "))
+      try fmtBoundVal(a, &mut m, rule, 1)
+      try mapAlloc(a, m.push('.'))
+      return .Ok(.Some(m))
+    }
+    return .Ok(.None)
+  }
+  if (useArray) {
+    if (k != JKind.Array && k != JKind.Object) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must be an array.")
+      return .Ok(.Some(m))
+    }
+    var count = (k == JKind.Array) ? doc.arrLen(nodeId) : doc.objLen(nodeId)
+    if (rule.hasNum && (@cast<i64>(count) < rule.numA || @cast<i64>(count) > rule.numB)) {
+      var m = try fmtFieldMsg(a, attr, "The ", " field must be between ")
+      try fmtBoundVal(a, &mut m, rule, 0)
+      try mapAlloc(a, m.pushStr(" and "))
+      try fmtBoundVal(a, &mut m, rule, 1)
+      try mapAlloc(a, m.push('.'))
+      return .Ok(.Some(m))
+    }
+    return .Ok(.None)
+  }
+  if (k != JKind.Str) {
+    var m = try fmtFieldMsg(a, attr, "The ", " field must be a number.")
+    return .Ok(.Some(m))
+  }
+  var len = utf8CharCount(doc.nodeStr(nodeId))
+  if (rule.hasNum && (@cast<i64>(len) < rule.numA || @cast<i64>(len) > rule.numB)) {
+    var m = try fmtFieldMsg(a, attr, "The ", " field must be between ")
+    try fmtBoundVal(a, &mut m, rule, 0)
+    try mapAlloc(a, m.pushStr(" and "))
+    try fmtBoundVal(a, &mut m, rule, 1)
+    try mapAlloc(a, m.push('.'))
+    return .Ok(.Some(m))
+  }
+  return .Ok(.None)
+}
+
+fn splitDotPath(a: AllocRef, path: str) -> Result<Vec<ByteBuf>, Error> {
+  var segs = Vec<ByteBuf>.new(a)
+  if (path.len == 0) {
+    return .Ok(segs)
+  }
+  var start: usize = 0
+  while (start <= path.len) {
+    match findByte(path, '.', start) {
+      .Some(pos) => {
+        var b = try bufFromStr(a, path[start..pos])
+        try mapAlloc(a, segs.push(b))
+        start = pos + 1
+      },
+      .None => {
+        var b = try bufFromStr(a, path[start..path.len])
+        try mapAlloc(a, segs.push(b))
+        break
+      },
+    }
+  }
+  return .Ok(segs)
+}
+
+fn setValidatedPath(
+  a: AllocRef,
+  dst: &mut JDoc,
+  dstRoot: u32,
+  segs: &Vec<ByteBuf>,
+  src: &JDoc,
+  srcId: u32,
+) -> Result<bool, Error> {
+  if (segs.len() == 0) {
+    return .Ok(true)
+  }
+  var cur = dstRoot
+  var last = segs.len() - 1
+  var i: usize = 0
+  while (i < last) {
+    var seg = segs.at(i).asStr()
+    var nextIsIdx = false
+    match parseUsize(segs.at(i + 1).asStr()) {
+      .Some(_) => { nextIsIdx = true },
+      .None => {},
+    }
+    if (dst.kindOf(cur) == JKind.Object) {
+      var existing = dst.get(cur, seg)
+      if (existing == JNONE) {
+        var container = nextIsIdx ? (try mapAllocU32(a, dst.array())) : (try mapAllocU32(a, dst.object()))
+        try mapAlloc(a, dst.objSet(cur, seg, container))
+        cur = container
+      } else {
+        cur = existing
+      }
+    } else if (dst.kindOf(cur) == JKind.Array) {
+      // Wildcard under an already-copied array keeps existing elements intact.
+      return .Ok(true)
+    } else {
+      return .Ok(true)
+    }
+    i = i + 1
+  }
+  var leafKey = segs.at(last).asStr()
+  var ck = dst.kindOf(cur)
+  if (ck == JKind.Object) {
+    var cloned = try mapAllocU32(a, dst.copyNodeFrom(src, srcId))
+    try mapAlloc(a, dst.objSet(cur, leafKey, cloned))
+  } else if (ck == JKind.Array) {
+    // Only append if the array has not already been populated by a parent rule.
+    match parseUsize(leafKey) {
+      .Some(idx) => {
+        if (idx == dst.arrLen(cur)) {
+          var cloned = try mapAllocU32(a, dst.copyNodeFrom(src, srcId))
+          try mapAlloc(a, dst.arrPush(cur, cloned))
+        }
+      },
+      .None => {},
+    }
+  }
+  return .Ok(true)
+}
+
+fn evalLeaf(
+  a: AllocRef,
+  input: &JDoc,
+  path: str,
+  present: bool,
+  nodeId: u32,
+  rules: &Vec<Rule>,
+  outDoc: &mut JDoc,
+  outRoot: u32,
+  errs: &mut ValidationErrors,
+) -> Result<bool, Error> {
+  var isNullable = false
+  var isSometimes = false
+  var hasNumericRule = false
+  var hasArrayRule = false
+  var ri: usize = 0
+  while (ri < rules.len()) {
+    match rules.at(ri).kind {
+      .Nullable => { isNullable = true },
+      .Sometimes => { isSometimes = true },
+      .Integer => { hasNumericRule = true },
+      .Numeric => { hasNumericRule = true },
+      .Array => { hasArrayRule = true },
+      _ => {},
+    }
+    ri = ri + 1
+  }
+
+  if (isSometimes && !present) {
+    return .Ok(true)
+  }
+
+  var attr = try displayAttribute(a, path)
+  var fieldFailed = false
+  var i: usize = 0
+  while (i < rules.len()) {
+    var rule = rules.at(i)
+    var rk = rule.kind
+    if (rk == RuleKind.Nullable || rk == RuleKind.Sometimes) {
+      i = i + 1
+      continue
+    }
+    if (!rule.isImplicit() && skipsOrdinaryRules(input, present, nodeId, isNullable)) {
+      i = i + 1
+      continue
+    }
+    var errOpt: Option<ByteBuf> = .None
+    if (rk == RuleKind.Required) {
+      if (!present || !isFilled(input, nodeId)) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field is required."))
+      }
+    } else if (rk == RuleKind.String) {
+      var k = input.kindOf(nodeId)
+      if (k != JKind.Null && k != JKind.Str) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field must be a string."))
+      }
+    } else if (rk == RuleKind.Integer) {
+      if (!isValidIntegerNode(input, nodeId)) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field must be an integer."))
+      }
+    } else if (rk == RuleKind.Numeric) {
+      if (!isValidNumericNode(input, nodeId)) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field must be a number."))
+      }
+    } else if (rk == RuleKind.Boolean) {
+      if (!isValidBoolNode(input, nodeId)) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field must be true or false."))
+      }
+    } else if (rk == RuleKind.Array) {
+      if (input.kindOf(nodeId) != JKind.Array) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field must be an array."))
+      }
+    } else if (rk == RuleKind.Email) {
+      if (input.kindOf(nodeId) != JKind.Str || !isValidEmail(input.nodeStr(nodeId))) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field must be a valid email address."))
+      }
+    } else if (rk == RuleKind.Url) {
+      if (input.kindOf(nodeId) != JKind.Str || !validUrlWithSchemes(input.nodeStr(nodeId), &rule.values)) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field must be a valid URL."))
+      }
+    } else if (rk == RuleKind.AlphaDash) {
+      if (input.kindOf(nodeId) != JKind.Str || !isAlphaDash(input.nodeStr(nodeId))) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The ", " field must only contain letters, numbers, dashes, and underscores."))
+      }
+    } else if (rk == RuleKind.Min) {
+      errOpt = try checkMin(a, input, nodeId, rule, attr.asStr(), hasNumericRule, hasArrayRule)
+    } else if (rk == RuleKind.Max) {
+      errOpt = try checkMax(a, input, nodeId, rule, attr.asStr(), hasNumericRule, hasArrayRule)
+    } else if (rk == RuleKind.Between) {
+      errOpt = try checkBetween(a, input, nodeId, rule, attr.asStr(), hasNumericRule, hasArrayRule)
+    } else if (rk == RuleKind.In) {
+      var matched = try nodeMatchesIn(a, input, nodeId, &rule.values)
+      if (!matched) {
+        errOpt = .Some(try fmtFieldMsg(a, attr.asStr(), "The selected ", " is invalid."))
+      }
+    }
+    match errOpt {
+      .Some(msg) => {
+        fieldFailed = true
+        try errs.add(a, path, msg.asStr())
+        if (rule.stopsOnFailure()) {
+          return .Ok(false)
+        }
+      },
+      .None => {},
+    }
+    i = i + 1
+  }
+
+  if (!fieldFailed && present && nodeId != JNONE) {
+    var pathSegs = try splitDotPath(a, path)
+    try setValidatedPath(a, outDoc, outRoot, &pathSegs, input, nodeId)
+  }
+  return .Ok(!fieldFailed)
+}
+
+fn evalPathRecursive(
+  a: AllocRef,
+  input: &JDoc,
+  present: bool,
+  nodeId: u32,
+  prefix: &mut ByteBuf,
+  segs: &Vec<ByteBuf>,
+  segIdx: usize,
+  rules: &Vec<Rule>,
+  outDoc: &mut JDoc,
+  outRoot: u32,
+  errs: &mut ValidationErrors,
+) -> Result<bool, Error> {
+  if (segIdx == segs.len()) {
+    return evalLeaf(a, input, prefix.asStr(), present, nodeId, rules, outDoc, outRoot, errs)
+  }
+  var seg = segs.at(segIdx).asStr()
+  var savedLen = prefix.len()
+  if (eq(seg, "*")) {
+    if (!present || nodeId == JNONE) {
+      return .Ok(true)
+    }
+    var k = input.kindOf(nodeId)
+    if (k == JKind.Array) {
+      var n = input.arrLen(nodeId)
+      var i: usize = 0
+      while (i < n) {
+        prefix.truncate(savedLen)
+        if (savedLen > 0) {
+          try mapAlloc(a, prefix.push('.'))
+        }
+        try mapAlloc(a, prefix.pushU64(@cast<u64>(i)))
+        var child = input.arrGet(nodeId, i)
+        try evalPathRecursive(a, input, true, child, prefix, segs, segIdx + 1, rules, outDoc, outRoot, errs)
+        i = i + 1
+      }
+      prefix.truncate(savedLen)
+      return .Ok(true)
+    } else if (k == JKind.Object) {
+      var n = input.objLen(nodeId)
+      var i: usize = 0
+      while (i < n) {
+        match input.objEntry(nodeId, i) {
+          .Some(e) => {
+            prefix.truncate(savedLen)
+            if (savedLen > 0) {
+              try mapAlloc(a, prefix.push('.'))
+            }
+            try mapAlloc(a, prefix.pushStr(e.key))
+            _ = try evalPathRecursive(a, input, true, e.val, prefix, segs, segIdx + 1, rules, outDoc, outRoot, errs)
+          },
+          .None => {},
+        }
+        i = i + 1
+      }
+      prefix.truncate(savedLen)
+      return .Ok(true)
+    }
+    return .Ok(true)
+  }
+
+  if (savedLen > 0) {
+    try mapAlloc(a, prefix.push('.'))
+  }
+  try mapAlloc(a, prefix.pushStr(seg))
+  var childId = JNONE
+  var childPresent = false
+  if (present && nodeId != JNONE && input.kindOf(nodeId) == JKind.Object) {
+    var found = input.get(nodeId, seg)
+    if (found != JNONE) {
+      childId = found
+      childPresent = true
+    }
+  }
+  var ok = try evalPathRecursive(a, input, childPresent, childId, prefix, segs, segIdx + 1, rules, outDoc, outRoot, errs)
+  prefix.truncate(savedLen)
+  return .Ok(ok)
+}
+
+/// Validates `input` against `rules` in declaration order.
+/// Returns a filtered `JDoc` containing only present validated fields on success,
+/// or an insertion-ordered `ValidationErrors` bag on failure.
+pub fn validate(a: AllocRef, input: &JDoc, rules: &[FieldRule]) -> Result<JDoc, ValidationErrors> {
+  var errs = ValidationErrors.new(a)
+  var outDoc = JDoc.new(a)
+  var outRoot = match outDoc.object() {
+    .Ok(id) => id,
+    .Err(_) => { return .Err(errs) },
+  }
+  outDoc.setRoot(outRoot)
+
+  var rootId = input.rootId()
+  var rootPresent = rootId != JNONE && input.kindOf(rootId) == JKind.Object
+  var prefix = ByteBuf.new(a)
+
+  var i: usize = 0
+  while (i < rules.len) {
+    var fr = &rules[i]
+    var segs = match splitDotPath(a, fr.field.asStr()) {
+      .Ok(s) => s,
+      .Err(_) => { return .Err(errs) },
+    }
+    prefix.clear()
+    match evalPathRecursive(a, input, rootPresent, rootId, &mut prefix, &segs, 0, &fr.rules, &mut outDoc, outRoot, &mut errs) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(errs) },
+    }
+    i = i + 1
+  }
+
+  if (!errs.isEmpty()) {
+    return .Err(errs)
+  }
+  return .Ok(outDoc)
+}
+
+/// Formats `errs` into Laravel's exact 422 JSON payload:
+/// `{"message":"<first> (and N more errors)","errors":{"field":["..."],...}}`
+pub fn format422Json(a: AllocRef, errs: &ValidationErrors) -> Result<ByteBuf, Error> {
+  var summary = try errs.summaryMessage(a)
+  var out = ByteBuf.new(a)
+  var w = JsonBufWriter.new(&mut out)
+  match w.beginObj() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  match w.key("message") { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  match w.strVal(summary.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  match w.key("errors") { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  match w.beginObj() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  var i: usize = 0
+  var n = errs.messages.len()
+  while (i < n) {
+    if (i > 0) {
+      match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+    }
+    var entry = match errs.messages.entryAt(i) {
+      .Some(e) => e,
+      .None => {
+        i = i + 1
+        continue
+      },
+    }
+    match w.key(entry.key.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+    match w.beginArr() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+    var j: usize = 0
+    while (j < entry.val.len()) {
+      if (j > 0) {
+        match w.comma() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+      }
+      match w.strVal(entry.val.at(j).asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+      j = j + 1
+    }
+    match w.endArr() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+    i = i + 1
+  }
+  match w.endObj() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  match w.endObj() { .Ok(_) => {}, .Err(_) => { return .Err(Error.oom(a)) } }
+  return .Ok(out)
+}

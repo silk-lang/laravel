@@ -1,0 +1,114 @@
+// Rendered view result and HTML view response helpers (`view.view`).
+// Stays independent of `http` to preserve the acyclic module DAG.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text as text
+import core.error { AppError, Error }
+import core.str { StrPair }
+import core.json { JDoc }
+import view.template { TemplateEngine }
+
+pub owned struct RenderedView {
+  pub status: u16,
+  pub contentType: ByteBuf,
+  pub headers: Vec<StrPair>,
+  pub body: ByteBuf,
+}
+
+fn viewAllocErr(a: AllocRef) -> Error {
+  return Error.fromKind(a, .OutOfMemory, "Out of memory")
+}
+
+fn cloneStr(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(viewAllocErr(a)),
+  }
+}
+
+impl RenderedView {
+  pub fn new(a: AllocRef, status: u16, contentType: str, body: ByteBuf) -> Result<RenderedView, Error> {
+    var ct = try cloneStr(a, contentType)
+    return .Ok(RenderedView {
+      .status = status,
+      .contentType = ct,
+      .headers = Vec<StrPair>.new(a),
+      .body = body,
+    })
+  }
+
+  pub fn html(a: AllocRef, status: u16, body: ByteBuf) -> Result<RenderedView, Error> {
+    return RenderedView.new(a, status, "text/html; charset=utf-8", body)
+  }
+
+  pub fn json(a: AllocRef, status: u16, body: ByteBuf) -> Result<RenderedView, Error> {
+    return RenderedView.new(a, status, "application/json", body)
+  }
+
+  pub fn empty(a: AllocRef, status: u16) -> Result<RenderedView, Error> {
+    return RenderedView.new(a, status, "", ByteBuf.new(a))
+  }
+
+  pub fn setHeader(self: &mut Self, a: AllocRef, key: str, val: str) -> Result<bool, Error> {
+    var i: usize = 0
+    while (i < self.headers.len()) {
+      var entry = self.headers.at(i)
+      if (text.eqIgnoreAsciiCase(entry.key.asStr(), key)) {
+        var nextVal = try cloneStr(a, val)
+        var slot = match self.headers.getMut(i) {
+          .Some(s) => s,
+          .None => { return .Ok(false) },
+        }
+        slot.val = nextVal
+        return .Ok(true)
+      }
+      i = i + 1
+    }
+    return self.addHeader(a, key, val)
+  }
+
+  pub fn addHeader(self: &mut Self, a: AllocRef, key: str, val: str) -> Result<bool, Error> {
+    var k = try cloneStr(a, key)
+    var v = try cloneStr(a, val)
+    var pair = StrPair { .key = k, .val = v }
+    return match self.headers.push(pair) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(viewAllocErr(a)),
+    }
+  }
+}
+
+pub fn renderView(
+  a: AllocRef,
+  engine: &TemplateEngine,
+  name: str,
+  data: &JDoc,
+) -> Result<ByteBuf, Error> {
+  return engine.render(a, name, data)
+}
+
+pub fn htmlResponse(
+  a: AllocRef,
+  engine: &TemplateEngine,
+  name: str,
+  data: &JDoc,
+  status: u16,
+) -> Result<RenderedView, Error> {
+  var body = try engine.render(a, name, data)
+  return RenderedView.html(a, status, body)
+}
+
+pub fn htmlResponseWithOptions(
+  a: AllocRef,
+  engine: &TemplateEngine,
+  name: str,
+  data: &JDoc,
+  status: u16,
+  safeKeys: &[str],
+  csrfToken: str,
+) -> Result<RenderedView, Error> {
+  var body = try engine.renderWithOptions(a, name, data, safeKeys, csrfToken)
+  return RenderedView.html(a, status, body)
+}

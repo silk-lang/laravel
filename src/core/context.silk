@@ -1,0 +1,47 @@
+// Per-request execution context holding Arc<Container>, request timestamp, and request ID.
+// Uses Arc<Container> (no lifetime parameter) so RouteHandlerFn / MiddlewareCallFn stay simple.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.layout { AllocError }
+import std.sync.arc { Arc }
+import core.config { Config }
+import core.container { Container }
+import core.crypt { Encrypter }
+
+pub owned struct Context {
+  pub container: Arc<Container>,
+  pub nowSecs: u64,
+  pub requestId: ByteBuf,
+}
+
+impl Context {
+  pub fn new(a: AllocRef, container: Arc<Container>, nowSecs: u64, requestId: str) -> Result<Context, AllocError> {
+    var rid = try ByteBuf.fromStr(a, requestId)
+    return .Ok(Context {
+      .container = container,
+      .nowSecs = nowSecs,
+      .requestId = rid,
+    })
+  }
+
+  pub fn fromContainer(a: AllocRef, container: Arc<Container>, requestId: str) -> Result<Context, AllocError> {
+    var ts = container.get().nowSecs()
+    return Context.new(a, container, ts, requestId)
+  }
+
+  pub fn config(self: &Self) -> &Config {
+    return self.container.get().config.get()
+  }
+
+  pub fn encrypter(self: &Self) -> &Encrypter {
+    return self.container.get().encrypter.get()
+  }
+
+  pub fn servicePtr(self: &Self, key: str) -> Option<*void> {
+    return self.container.get().servicePtr(key)
+  }
+
+  pub fn syncAlloc(self: &Self) -> SyncAllocRef {
+    return self.container.get().syncAlloc
+  }
+}

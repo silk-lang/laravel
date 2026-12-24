@@ -1,0 +1,73 @@
+// Checks the input of a request against validation rules.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import core.error { Error }
+import core.json { JDoc, JNONE }
+import http { Request }
+import validation { FieldRule, ValidationErrors, validate }
+
+pub struct Field {
+  /// Reaches into objects with dots, such as `author.email`.
+  pub name: str,
+  /// Such as `required|string|max:120`.
+  pub rules: str,
+}
+
+pub owned struct Checked {
+  _data: JDoc,
+  pub errors: ValidationErrors,
+}
+
+impl Checked {
+  pub fn failed(self: &Self) -> bool { return !self.errors.isEmpty() }
+
+  /// The fields that have rules. Empty after a failure.
+  pub fn data(self: &Self) -> &JDoc { return &self._data }
+
+  /// A string field, or "" when it is missing or null.
+  pub fn string(self: &Self, name: str) -> str {
+    if (self._data.rootId() == JNONE) return ""
+    return match self._data.getStr(self._data.rootId(), name) { .Some(s) => s, .None => "" }
+  }
+
+  pub fn integer(self: &Self, name: str) -> Option<i64> {
+    if (self._data.rootId() == JNONE) return .None
+    return self._data.getI64(self._data.rootId(), name)
+  }
+
+  /// An object with the first message of each field, for views.
+  pub fn messages(self: &Self, a: AllocRef) -> Result<JDoc, Error> {
+    var doc = JDoc.new(a)
+    var root = match doc.object() { .Ok(id) => id, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    doc.setRoot(root)
+    for (var i: usize = 0; i < self.errors.messages.len(); i++) {
+      match self.errors.messages.entryAt(i) {
+        .Some(entry) => {
+          if (entry.val.len() == 0) continue
+          if let .Err(e) = doc.objSetStr(root, entry.key.asStr(), entry.val.at(0).asStr()) {
+            return .Err(Error.fromAlloc(a, e))
+          }
+        },
+        .None => {},
+      }
+    }
+    return .Ok(doc)
+  }
+}
+
+/// Validates the body of a request: JSON or a form.
+pub fn check(req: &mut Request, fields: &[Field]) -> Result<Checked, Error> {
+  var a = req.alloc
+  var rules = Vec<FieldRule>.new(a)
+  for (var i: usize = 0; i < fields.len; i++) {
+    if let .Err(e) = rules.push(try FieldRule.new(a, fields[i].name, fields[i].rules)) {
+      return .Err(Error.fromAlloc(a, e))
+    }
+  }
+  var input = try req.loadInput()
+  return match validate(a, input, rules.asSlice()) {
+    .Ok(data) => .Ok(Checked { ._data = data, .errors = ValidationErrors.new(a) }),
+    .Err(errors) => .Ok(Checked { ._data = JDoc.new(a), .errors = errors }),
+  }
+}

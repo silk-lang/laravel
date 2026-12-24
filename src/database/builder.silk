@@ -1,0 +1,820 @@
+// AST-based SQL query compiler generating ?-bound SQLite queries.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.text
+import core.error { Error, AppError }
+import database.sqlite { Connection, DbValue, Row }
+import database.schema { quoteIdent, quoteIdentSegment }
+
+fn qbOom(a: AllocRef) -> Error {
+  return Error.fromKind(a, AppError.OutOfMemory, "query builder out of memory")
+}
+
+fn qbErr(a: AllocRef, msg: str) -> Error {
+  return Error.fromKind(a, AppError.Db, msg)
+}
+
+fn pushStrOk(a: AllocRef, buf: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  return match buf.pushStr(s) {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(qbOom(a)),
+  }
+}
+
+fn pushByteOk(a: AllocRef, buf: &mut ByteBuf, b: u8) -> Result<bool, Error> {
+  return match buf.push(b) {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(qbOom(a)),
+  }
+}
+
+fn bufStr(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(qbOom(a)),
+  }
+}
+
+pub enum WhereOp : u8 {
+  Eq,
+  Ne,
+  Gt,
+  Gte,
+  Lt,
+  Lte,
+  Like,
+  NotLike,
+  In,
+  NotIn,
+  IsNull,
+  IsNotNull,
+}
+
+pub enum SortDir : u8 {
+  Asc,
+  Desc,
+}
+
+pub enum AggregateKind : u8 {
+  Count,
+  Sum,
+  Avg,
+  Min,
+  Max,
+}
+
+pub owned struct CompiledSql {
+  pub sql: ByteBuf,
+  pub bindings: Vec<DbValue>,
+}
+
+pub owned struct SelectExpr {
+  pub expr: ByteBuf,
+  pub alias: ByteBuf,
+}
+
+pub owned struct JoinClause {
+  pub kind: ByteBuf,
+  pub table: ByteBuf,
+  pub leftCol: ByteBuf,
+  pub op: ByteBuf,
+  pub rightCol: ByteBuf,
+}
+
+pub owned struct OrderClause {
+  pub column: ByteBuf,
+  pub dir: SortDir,
+}
+
+pub owned struct Assignment {
+  pub column: ByteBuf,
+  pub value: DbValue,
+}
+
+// Flat arena representation avoids recursive owned structs for OR groups.
+pub owned struct WhereNode {
+  pub isOr: bool,
+  pub isGroup: bool,
+  pub escapeBackslash: bool,
+  pub column: ByteBuf,
+  pub op: WhereOp,
+  pub value: DbValue,
+  pub values: Vec<DbValue>,
+  pub groupStart: usize,
+  pub groupEnd: usize,
+}
+
+pub owned struct QueryBuilder {
+  _alloc: AllocRef,
+  pub tableName: ByteBuf,
+  pub distinctFlag: bool,
+  pub selects: Vec<SelectExpr>,
+  pub joins: Vec<JoinClause>,
+  pub whereNodes: Vec<WhereNode>,
+  pub rootConds: Vec<usize>,
+  pub groupChildren: Vec<usize>,
+  pub groupBys: Vec<ByteBuf>,
+  pub orders: Vec<OrderClause>,
+  pub limitVal: Option<u64>,
+  pub offsetVal: Option<u64>,
+  pub assignments: Vec<Assignment>,
+}
+
+fn escapeLikePattern(a: AllocRef, needle: str) -> Result<ByteBuf, Error> {
+  var out = ByteBuf.new(a)
+  try pushByteOk(a, &mut out, '%')
+  var i: usize = 0
+  while (i < needle.len) {
+    var ch = needle[i]
+    if (ch == '%' || ch == '_' || ch == '\\') {
+      try pushByteOk(a, &mut out, '\\')
+    }
+    try pushByteOk(a, &mut out, ch)
+    i = i + 1
+  }
+  try pushByteOk(a, &mut out, '%')
+  return .Ok(out)
+}
+
+fn opSql(op: WhereOp) -> str<'static> {
+  return match op {
+    .Eq => "=",
+    .Ne => "!=",
+    .Gt => ">",
+    .Gte => ">=",
+    .Lt => "<",
+    .Lte => "<=",
+    .Like => "LIKE",
+    .NotLike => "NOT LIKE",
+    .In => "IN",
+    .NotIn => "NOT IN",
+    .IsNull => "IS NULL",
+    .IsNotNull => "IS NOT NULL",
+  }
+}
+
+fn aggSql(kind: AggregateKind) -> str<'static> {
+  return match kind {
+    .Count => "COUNT",
+    .Sum => "SUM",
+    .Avg => "AVG",
+    .Min => "MIN",
+    .Max => "MAX",
+  }
+}
+
+impl QueryBuilder {
+  pub fn table(a: AllocRef, name: str) -> Result<QueryBuilder, Error> {
+    var t = try bufStr(a, name)
+    return .Ok(QueryBuilder {
+      ._alloc = a,
+      .tableName = t,
+      .distinctFlag = false,
+      .selects = Vec<SelectExpr>.new(a),
+      .joins = Vec<JoinClause>.new(a),
+      .whereNodes = Vec<WhereNode>.new(a),
+      .rootConds = Vec<usize>.new(a),
+      .groupChildren = Vec<usize>.new(a),
+      .groupBys = Vec<ByteBuf>.new(a),
+      .orders = Vec<OrderClause>.new(a),
+      .limitVal = .None,
+      .offsetVal = .None,
+      .assignments = Vec<Assignment>.new(a),
+    })
+  }
+
+  pub fn distinct(self: &mut Self) {
+    self.distinctFlag = true
+  }
+
+  pub fn select(self: &mut Self, cols: &[str]) -> Result<bool, Error> {
+    var i: usize = 0
+    while (i < cols.len) {
+      try self.selectAs(cols[i], "")
+      i = i + 1
+    }
+    return .Ok(true)
+  }
+
+  pub fn selectAs(self: &mut Self, expr: str, alias: str) -> Result<bool, Error> {
+    var se: SelectExpr = {
+      .expr = try bufStr(self._alloc, expr),
+      .alias = try bufStr(self._alloc, alias),
+    }
+    return match self.selects.push(se) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(qbOom(self._alloc)),
+    }
+  }
+
+  pub fn join(self: &mut Self, kind: str, tbl: str, leftCol: str, op: str, rightCol: str) -> Result<bool, Error> {
+    var jc: JoinClause = {
+      .kind = try bufStr(self._alloc, kind),
+      .table = try bufStr(self._alloc, tbl),
+      .leftCol = try bufStr(self._alloc, leftCol),
+      .op = try bufStr(self._alloc, op),
+      .rightCol = try bufStr(self._alloc, rightCol),
+    }
+    return match self.joins.push(jc) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(qbOom(self._alloc)),
+    }
+  }
+
+  pub fn innerJoin(self: &mut Self, tbl: str, leftCol: str, rightCol: str) -> Result<bool, Error> {
+    return self.join("INNER", tbl, leftCol, "=", rightCol)
+  }
+
+  pub fn leftJoin(self: &mut Self, tbl: str, leftCol: str, rightCol: str) -> Result<bool, Error> {
+    return self.join("LEFT", tbl, leftCol, "=", rightCol)
+  }
+
+  fn pushWhereNode(self: &mut Self, node: WhereNode, attachRoot: bool) -> Result<usize, Error> {
+    var id = self.whereNodes.len()
+    match self.whereNodes.push(node) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(qbOom(self._alloc)) },
+    }
+    if (attachRoot) {
+      match self.rootConds.push(id) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(qbOom(self._alloc)) },
+      }
+    }
+    return .Ok(id)
+  }
+
+  pub fn whereOp(self: &mut Self, col: str, op: WhereOp, val: DbValue) -> Result<bool, Error> {
+    var node: WhereNode = {
+      .isOr = false,
+      .isGroup = false,
+      .escapeBackslash = false,
+      .column = try bufStr(self._alloc, col),
+      .op = op,
+      .value = val,
+      .values = Vec<DbValue>.new(self._alloc),
+      .groupStart = 0,
+      .groupEnd = 0,
+    }
+    _ = try self.pushWhereNode(node, true)
+    return .Ok(true)
+  }
+
+  pub fn whereEq(self: &mut Self, col: str, val: DbValue) -> Result<bool, Error> {
+    return self.whereOp(col, WhereOp.Eq, val)
+  }
+
+  pub fn whereEqStr(self: &mut Self, col: str, s: str) -> Result<bool, Error> {
+    var v = try DbValue.textVal(self._alloc, s)
+    return self.whereEq(col, v)
+  }
+
+  pub fn whereEqI64(self: &mut Self, col: str, n: i64) -> Result<bool, Error> {
+    return self.whereEq(col, DbValue.Int(n))
+  }
+
+  pub fn whereNull(self: &mut Self, col: str) -> Result<bool, Error> {
+    return self.whereOp(col, WhereOp.IsNull, DbValue.Null)
+  }
+
+  pub fn whereNotNull(self: &mut Self, col: str) -> Result<bool, Error> {
+    return self.whereOp(col, WhereOp.IsNotNull, DbValue.Null)
+  }
+
+  pub fn whereIn(self: &mut Self, col: str, vals: Vec<DbValue>) -> Result<bool, Error> {
+    var node: WhereNode = {
+      .isOr = false,
+      .isGroup = false,
+      .escapeBackslash = false,
+      .column = try bufStr(self._alloc, col),
+      .op = WhereOp.In,
+      .value = DbValue.Null,
+      .values = vals,
+      .groupStart = 0,
+      .groupEnd = 0,
+    }
+    _ = try self.pushWhereNode(node, true)
+    return .Ok(true)
+  }
+
+  // Adds (col[0] LIKE ? OR col[1] LIKE ? ...) bound to `pattern`.
+  pub fn whereOrLike(self: &mut Self, cols: &[str], pattern: str) -> Result<bool, Error> {
+    if (cols.len == 0) return .Ok(true)
+    var gStart = self.groupChildren.len()
+    var i: usize = 0
+    while (i < cols.len) {
+      var val = try DbValue.textVal(self._alloc, pattern)
+      var child: WhereNode = {
+        .isOr = i > 0,
+        .isGroup = false,
+        .escapeBackslash = false,
+        .column = try bufStr(self._alloc, cols[i]),
+        .op = WhereOp.Like,
+        .value = val,
+        .values = Vec<DbValue>.new(self._alloc),
+        .groupStart = 0,
+        .groupEnd = 0,
+      }
+      var childId = try self.pushWhereNode(child, false)
+      match self.groupChildren.push(childId) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(qbOom(self._alloc)) },
+      }
+      i = i + 1
+    }
+    var gEnd = self.groupChildren.len()
+    var grp: WhereNode = {
+      .isOr = false,
+      .isGroup = true,
+      .escapeBackslash = false,
+      .column = ByteBuf.new(self._alloc),
+      .op = WhereOp.Eq,
+      .value = DbValue.Null,
+      .values = Vec<DbValue>.new(self._alloc),
+      .groupStart = gStart,
+      .groupEnd = gEnd,
+    }
+    _ = try self.pushWhereNode(grp, true)
+    return .Ok(true)
+  }
+
+  // Escapes LIKE wildcards (%, _, \) and wraps needle in %...% with ESCAPE '\'.
+  pub fn whereOrContains(self: &mut Self, cols: &[str], needle: str) -> Result<bool, Error> {
+    if (cols.len == 0) return .Ok(true)
+    var pat = try escapeLikePattern(self._alloc, needle)
+    var gStart = self.groupChildren.len()
+    var i: usize = 0
+    while (i < cols.len) {
+      var patCopy = match pat.clone(self._alloc) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(qbOom(self._alloc)) },
+      }
+      var child: WhereNode = {
+        .isOr = i > 0,
+        .isGroup = false,
+        .escapeBackslash = true,
+        .column = try bufStr(self._alloc, cols[i]),
+        .op = WhereOp.Like,
+        .value = DbValue.Text(patCopy),
+        .values = Vec<DbValue>.new(self._alloc),
+        .groupStart = 0,
+        .groupEnd = 0,
+      }
+      var childId = try self.pushWhereNode(child, false)
+      match self.groupChildren.push(childId) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(qbOom(self._alloc)) },
+      }
+      i = i + 1
+    }
+    var gEnd = self.groupChildren.len()
+    var grp: WhereNode = {
+      .isOr = false,
+      .isGroup = true,
+      .escapeBackslash = false,
+      .column = ByteBuf.new(self._alloc),
+      .op = WhereOp.Eq,
+      .value = DbValue.Null,
+      .values = Vec<DbValue>.new(self._alloc),
+      .groupStart = gStart,
+      .groupEnd = gEnd,
+    }
+    _ = try self.pushWhereNode(grp, true)
+    return .Ok(true)
+  }
+
+  pub fn groupBy(self: &mut Self, col: str) -> Result<bool, Error> {
+    var cb = try bufStr(self._alloc, col)
+    return match self.groupBys.push(cb) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(qbOom(self._alloc)),
+    }
+  }
+
+  pub fn orderBy(self: &mut Self, col: str, dir: SortDir) -> Result<bool, Error> {
+    var oc: OrderClause = {
+      .column = try bufStr(self._alloc, col),
+      .dir = dir,
+    }
+    return match self.orders.push(oc) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(qbOom(self._alloc)),
+    }
+  }
+
+  pub fn orderByAllowlisted(self: &mut Self, col: str, dir: SortDir, allowed: &[str]) -> Result<bool, Error> {
+    var ok = false
+    var i: usize = 0
+    while (i < allowed.len) {
+      if (text.eq(col, allowed[i])) {
+        ok = true
+        break
+      }
+      i = i + 1
+    }
+    if (!ok) return .Err(qbErr(self._alloc, "orderBy column not in allowlist"))
+    return self.orderBy(col, dir)
+  }
+
+  pub fn limit(self: &mut Self, n: u64) {
+    self.limitVal = .Some(n)
+  }
+
+  pub fn offset(self: &mut Self, n: u64) {
+    self.offsetVal = .Some(n)
+  }
+
+  pub fn setValue(self: &mut Self, col: str, val: DbValue) -> Result<bool, Error> {
+    var asn: Assignment = {
+      .column = try bufStr(self._alloc, col),
+      .value = val,
+    }
+    return match self.assignments.push(asn) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(qbOom(self._alloc)),
+    }
+  }
+
+  pub fn setStr(self: &mut Self, col: str, s: str) -> Result<bool, Error> {
+    var v = try DbValue.textVal(self._alloc, s)
+    return self.setValue(col, v)
+  }
+
+  pub fn setI64(self: &mut Self, col: str, n: i64) -> Result<bool, Error> {
+    return self.setValue(col, DbValue.Int(n))
+  }
+
+  pub fn setNull(self: &mut Self, col: str) -> Result<bool, Error> {
+    return self.setValue(col, DbValue.Null)
+  }
+
+  fn compileWhereNode(
+    self: &Self,
+    a: AllocRef,
+    nodeId: usize,
+    sql: &mut ByteBuf,
+    bindings: &mut Vec<DbValue>,
+  ) -> Result<bool, Error> {
+    var node = self.whereNodes.at(nodeId)
+    if (node.isGroup) {
+      try pushByteOk(a, sql, '(')
+      var i = node.groupStart
+      while (i < node.groupEnd) {
+        var cid = *self.groupChildren.at(i)
+        var child = self.whereNodes.at(cid)
+        if (i > node.groupStart) {
+          try pushStrOk(a, sql, child.isOr ? " OR " : " AND ")
+        }
+        try self.compileWhereNode(a, cid, sql, bindings)
+        i = i + 1
+      }
+      return pushByteOk(a, sql, ')')
+    }
+
+    try quoteIdent(a, sql, node.column.asStr())
+    if (node.op == WhereOp.IsNull || node.op == WhereOp.IsNotNull) {
+      try pushByteOk(a, sql, ' ')
+      return pushStrOk(a, sql, opSql(node.op))
+    }
+    if (node.op == WhereOp.In || node.op == WhereOp.NotIn) {
+      if (node.values.len() == 0) {
+        // Match SQL semantics for empty IN / NOT IN.
+        try pushStrOk(a, sql, node.op == WhereOp.In ? " IN (SELECT 1 WHERE 0)" : " NOT IN (SELECT 1 WHERE 0)")
+        return .Ok(true)
+      }
+      try pushByteOk(a, sql, ' ')
+      try pushStrOk(a, sql, opSql(node.op))
+      try pushStrOk(a, sql, " (")
+      var j: usize = 0
+      while (j < node.values.len()) {
+        if (j > 0) try pushStrOk(a, sql, ", ")
+        try pushByteOk(a, sql, '?')
+        var cloned = try node.values.at(j).clone(a)
+        match bindings.push(cloned) { .Ok(_) => {}, .Err(_) => { return .Err(qbOom(a)) } }
+        j = j + 1
+      }
+      return pushByteOk(a, sql, ')')
+    }
+    try pushByteOk(a, sql, ' ')
+    try pushStrOk(a, sql, opSql(node.op))
+    try pushStrOk(a, sql, " ?")
+    if (node.escapeBackslash) {
+      try pushStrOk(a, sql, " ESCAPE '\\'")
+    }
+    var cloned = try node.value.clone(a)
+    return match bindings.push(cloned) {
+      .Ok(v) => .Ok(v),
+      .Err(_) => .Err(qbOom(a)),
+    }
+  }
+
+  fn compileFromJoinsWhere(
+    self: &Self,
+    a: AllocRef,
+    sql: &mut ByteBuf,
+    bindings: &mut Vec<DbValue>,
+  ) -> Result<bool, Error> {
+    try pushStrOk(a, sql, " FROM ")
+    try quoteIdentSegment(a, sql, self.tableName.asStr())
+    var j: usize = 0
+    while (j < self.joins.len()) {
+      var jc = self.joins.at(j)
+      try pushByteOk(a, sql, ' ')
+      try pushStrOk(a, sql, jc.kind.asStr())
+      try pushStrOk(a, sql, " JOIN ")
+      try quoteIdentSegment(a, sql, jc.table.asStr())
+      try pushStrOk(a, sql, " ON ")
+      try quoteIdent(a, sql, jc.leftCol.asStr())
+      try pushByteOk(a, sql, ' ')
+      try pushStrOk(a, sql, jc.op.asStr())
+      try pushByteOk(a, sql, ' ')
+      try quoteIdent(a, sql, jc.rightCol.asStr())
+      j = j + 1
+    }
+    if (self.rootConds.len() > 0) {
+      try pushStrOk(a, sql, " WHERE ")
+      var i: usize = 0
+      while (i < self.rootConds.len()) {
+        var cid = *self.rootConds.at(i)
+        var node = self.whereNodes.at(cid)
+        if (i > 0) {
+          try pushStrOk(a, sql, node.isOr ? " OR " : " AND ")
+        }
+        try self.compileWhereNode(a, cid, sql, bindings)
+        i = i + 1
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn compileSelectCore(
+    self: &Self,
+    a: AllocRef,
+    sql: &mut ByteBuf,
+    bindings: &mut Vec<DbValue>,
+  ) -> Result<bool, Error> {
+    try pushStrOk(a, sql, self.distinctFlag ? "SELECT DISTINCT " : "SELECT ")
+    if (self.selects.len() == 0) {
+      try pushByteOk(a, sql, '*')
+    } else {
+      var i: usize = 0
+      while (i < self.selects.len()) {
+        if (i > 0) try pushStrOk(a, sql, ", ")
+        var se = self.selects.at(i)
+        try quoteIdent(a, sql, se.expr.asStr())
+        if (se.alias.len() > 0) {
+          try pushStrOk(a, sql, " AS ")
+          try quoteIdentSegment(a, sql, se.alias.asStr())
+        }
+        i = i + 1
+      }
+    }
+    try self.compileFromJoinsWhere(a, sql, bindings)
+    if (self.groupBys.len() > 0) {
+      try pushStrOk(a, sql, " GROUP BY ")
+      var g: usize = 0
+      while (g < self.groupBys.len()) {
+        if (g > 0) try pushStrOk(a, sql, ", ")
+        try quoteIdent(a, sql, self.groupBys.at(g).asStr())
+        g = g + 1
+      }
+    }
+    if (self.orders.len() > 0) {
+      try pushStrOk(a, sql, " ORDER BY ")
+      var k: usize = 0
+      while (k < self.orders.len()) {
+        if (k > 0) try pushStrOk(a, sql, ", ")
+        var oc = self.orders.at(k)
+        try quoteIdent(a, sql, oc.column.asStr())
+        try pushStrOk(a, sql, oc.dir == SortDir.Desc ? " DESC" : " ASC")
+        k = k + 1
+      }
+    }
+    return .Ok(true)
+  }
+
+  pub fn compileSelect(self: &Self, a: AllocRef) -> Result<CompiledSql, Error> {
+    var sql = ByteBuf.new(a)
+    var bindings = Vec<DbValue>.new(a)
+    try self.compileSelectCore(a, &mut sql, &mut bindings)
+    match self.limitVal {
+      .Some(lim) => {
+        try pushStrOk(a, &mut sql, " LIMIT ?")
+        match bindings.push(DbValue.Int(@cast<i64>(lim))) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(qbOom(a)) },
+        }
+      },
+      .None => {},
+    }
+    match self.offsetVal {
+      .Some(off) => {
+        match self.limitVal {
+          .None => { _ = try pushStrOk(a, &mut sql, " LIMIT -1") },
+          .Some(_) => {},
+        }
+        try pushStrOk(a, &mut sql, " OFFSET ?")
+        match bindings.push(DbValue.Int(@cast<i64>(off))) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(qbOom(a)) },
+        }
+      },
+      .None => {},
+    }
+    return .Ok(CompiledSql { .sql = sql, .bindings = bindings })
+  }
+
+  pub fn compileSelectWithLimitOffset(self: &Self, a: AllocRef, lim: u64, off: u64) -> Result<CompiledSql, Error> {
+    var sql = ByteBuf.new(a)
+    var bindings = Vec<DbValue>.new(a)
+    try self.compileSelectCore(a, &mut sql, &mut bindings)
+    try pushStrOk(a, &mut sql, " LIMIT ? OFFSET ?")
+    match bindings.push(DbValue.Int(@cast<i64>(lim))) { .Ok(_) => {}, .Err(_) => { return .Err(qbOom(a)) } }
+    match bindings.push(DbValue.Int(@cast<i64>(off))) { .Ok(_) => {}, .Err(_) => { return .Err(qbOom(a)) } }
+    return .Ok(CompiledSql { .sql = sql, .bindings = bindings })
+  }
+
+  pub fn compileAggregate(self: &Self, a: AllocRef, kind: AggregateKind, col: str) -> Result<CompiledSql, Error> {
+    var sql = ByteBuf.new(a)
+    var bindings = Vec<DbValue>.new(a)
+    try pushStrOk(a, &mut sql, "SELECT ")
+    try pushStrOk(a, &mut sql, aggSql(kind))
+    try pushByteOk(a, &mut sql, '(')
+    try quoteIdent(a, &mut sql, col)
+    try pushStrOk(a, &mut sql, ") AS \"agg\"")
+    try self.compileFromJoinsWhere(a, &mut sql, &mut bindings)
+    return .Ok(CompiledSql { .sql = sql, .bindings = bindings })
+  }
+
+  pub fn compileCount(self: &Self, a: AllocRef) -> Result<CompiledSql, Error> {
+    return self.compileAggregate(a, AggregateKind.Count, "*")
+  }
+
+  pub fn compileInsert(self: &Self, a: AllocRef) -> Result<CompiledSql, Error> {
+    if (self.assignments.len() == 0) return .Err(qbErr(a, "INSERT requires at least one column value"))
+    var sql = ByteBuf.new(a)
+    var bindings = Vec<DbValue>.new(a)
+    try pushStrOk(a, &mut sql, "INSERT INTO ")
+    try quoteIdentSegment(a, &mut sql, self.tableName.asStr())
+    try pushStrOk(a, &mut sql, " (")
+    var i: usize = 0
+    while (i < self.assignments.len()) {
+      if (i > 0) try pushStrOk(a, &mut sql, ", ")
+      try quoteIdentSegment(a, &mut sql, self.assignments.at(i).column.asStr())
+      i = i + 1
+    }
+    try pushStrOk(a, &mut sql, ") VALUES (")
+    var j: usize = 0
+    while (j < self.assignments.len()) {
+      if (j > 0) try pushStrOk(a, &mut sql, ", ")
+      try pushByteOk(a, &mut sql, '?')
+      var cloned = try self.assignments.at(j).value.clone(a)
+      match bindings.push(cloned) { .Ok(_) => {}, .Err(_) => { return .Err(qbOom(a)) } }
+      j = j + 1
+    }
+    try pushByteOk(a, &mut sql, ')')
+    return .Ok(CompiledSql { .sql = sql, .bindings = bindings })
+  }
+
+  pub fn compileUpdate(self: &Self, a: AllocRef) -> Result<CompiledSql, Error> {
+    if (self.assignments.len() == 0) return .Err(qbErr(a, "UPDATE requires at least one column value"))
+    var sql = ByteBuf.new(a)
+    var bindings = Vec<DbValue>.new(a)
+    try pushStrOk(a, &mut sql, "UPDATE ")
+    try quoteIdentSegment(a, &mut sql, self.tableName.asStr())
+    try pushStrOk(a, &mut sql, " SET ")
+    var i: usize = 0
+    while (i < self.assignments.len()) {
+      if (i > 0) try pushStrOk(a, &mut sql, ", ")
+      var asn = self.assignments.at(i)
+      try quoteIdentSegment(a, &mut sql, asn.column.asStr())
+      try pushStrOk(a, &mut sql, " = ?")
+      var cloned = try asn.value.clone(a)
+      match bindings.push(cloned) { .Ok(_) => {}, .Err(_) => { return .Err(qbOom(a)) } }
+      i = i + 1
+    }
+    if (self.rootConds.len() > 0) {
+      try pushStrOk(a, &mut sql, " WHERE ")
+      var k: usize = 0
+      while (k < self.rootConds.len()) {
+        var cid = *self.rootConds.at(k)
+        var node = self.whereNodes.at(cid)
+        if (k > 0) {
+          try pushStrOk(a, &mut sql, node.isOr ? " OR " : " AND ")
+        }
+        try self.compileWhereNode(a, cid, &mut sql, &mut bindings)
+        k = k + 1
+      }
+    }
+    return .Ok(CompiledSql { .sql = sql, .bindings = bindings })
+  }
+
+  pub fn compileDelete(self: &Self, a: AllocRef) -> Result<CompiledSql, Error> {
+    var sql = ByteBuf.new(a)
+    var bindings = Vec<DbValue>.new(a)
+    try pushStrOk(a, &mut sql, "DELETE FROM ")
+    try quoteIdentSegment(a, &mut sql, self.tableName.asStr())
+    if (self.rootConds.len() > 0) {
+      try pushStrOk(a, &mut sql, " WHERE ")
+      var k: usize = 0
+      while (k < self.rootConds.len()) {
+        var cid = *self.rootConds.at(k)
+        var node = self.whereNodes.at(cid)
+        if (k > 0) {
+          try pushStrOk(a, &mut sql, node.isOr ? " OR " : " AND ")
+        }
+        try self.compileWhereNode(a, cid, &mut sql, &mut bindings)
+        k = k + 1
+      }
+    }
+    return .Ok(CompiledSql { .sql = sql, .bindings = bindings })
+  }
+
+  // --- Execution helpers ---
+  pub fn get(self: &Self, a: AllocRef, conn: &mut Connection) -> Result<Vec<Row>, Error> {
+    var compiled = try self.compileSelect(a)
+    return conn.query(a, compiled.sql.asStr(), compiled.bindings.asSlice())
+  }
+
+  pub fn first(self: &Self, a: AllocRef, conn: &mut Connection) -> Result<Option<Row>, Error> {
+    var compiled = try self.compileSelectWithLimitOffset(a, 1, 0)
+    return conn.queryOne(a, compiled.sql.asStr(), compiled.bindings.asSlice())
+  }
+
+  pub fn count(self: &Self, a: AllocRef, conn: &mut Connection) -> Result<u64, Error> {
+    var compiled = try self.compileCount(a)
+    var rowOpt = try conn.queryOne(a, compiled.sql.asStr(), compiled.bindings.asSlice())
+    return match rowOpt {
+      .Some(row) => {
+        match row.getAt(0) {
+          .Some(v) => {
+            match v.asInt() {
+              .Some(n) => .Ok(n < 0 ? 0 : @cast<u64>(n)),
+              .None => .Ok(0),
+            }
+          },
+          .None => .Ok(0),
+        }
+      },
+      .None => .Ok(0),
+    }
+  }
+
+  pub fn sum(self: &Self, a: AllocRef, conn: &mut Connection, col: str) -> Result<i64, Error> {
+    var compiled = try self.compileAggregate(a, AggregateKind.Sum, col)
+    var rowOpt = try conn.queryOne(a, compiled.sql.asStr(), compiled.bindings.asSlice())
+    return match rowOpt {
+      .Some(row) => {
+        match row.getAt(0) {
+          .Some(v) => {
+            match v.asInt() {
+              .Some(n) => .Ok(n),
+              .None => {
+                match v.asFloat() {
+                  .Some(f) => .Ok(@cast<i64>(f)),
+                  .None => .Ok(0),
+                }
+              },
+            }
+          },
+          .None => .Ok(0),
+        }
+      },
+      .None => .Ok(0),
+    }
+  }
+
+  pub fn aggregate(self: &Self, a: AllocRef, conn: &mut Connection, kind: AggregateKind, col: str) -> Result<Option<DbValue>, Error> {
+    var compiled = try self.compileAggregate(a, kind, col)
+    var rowOpt = try conn.queryOne(a, compiled.sql.asStr(), compiled.bindings.asSlice())
+    return match rowOpt {
+      .Some(row) => {
+        match row.getAt(0) {
+          .Some(v) => {
+            var c = try v.clone(a)
+            return .Ok(.Some(c))
+          },
+          .None => .Ok(.None),
+        }
+      },
+      .None => .Ok(.None),
+    }
+  }
+
+  pub fn insert(self: &Self, a: AllocRef, conn: &mut Connection) -> Result<i64, Error> {
+    var compiled = try self.compileInsert(a)
+    _ = try conn.execute(compiled.sql.asStr(), compiled.bindings.asSlice())
+    return .Ok(conn.lastInsertRowId())
+  }
+
+  pub fn update(self: &Self, a: AllocRef, conn: &mut Connection) -> Result<i64, Error> {
+    var compiled = try self.compileUpdate(a)
+    return conn.execute(compiled.sql.asStr(), compiled.bindings.asSlice())
+  }
+
+  pub fn delete(self: &Self, a: AllocRef, conn: &mut Connection) -> Result<i64, Error> {
+    var compiled = try self.compileDelete(a)
+    return conn.execute(compiled.sql.asStr(), compiled.bindings.asSlice())
+  }
+}

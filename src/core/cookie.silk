@@ -1,0 +1,109 @@
+// Cookie parsing and Set-Cookie formatting matching upstream laravel-rust attribute order.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text { trimAscii }
+import core.str { StrPair }
+
+pub owned struct Cookie {
+  pub name: ByteBuf,
+  pub value: ByteBuf,
+  pub path: ByteBuf,
+  pub httpOnly: bool,
+  pub sameSite: ByteBuf,
+  pub maxAge: Option<i64>,
+  pub secure: bool,
+}
+
+impl Cookie {
+  pub fn new(a: AllocRef, name: str, value: str) -> Result<Cookie, AllocError> {
+    var nameBuf = try ByteBuf.fromStr(a, name)
+    var valBuf = try ByteBuf.fromStr(a, value)
+    var pathBuf = try ByteBuf.fromStr(a, "/")
+    var sameSiteBuf = try ByteBuf.fromStr(a, "Lax")
+    return .Ok(Cookie {
+      .name = nameBuf,
+      .value = valBuf,
+      .path = pathBuf,
+      .httpOnly = false,
+      .sameSite = sameSiteBuf,
+      .maxAge = .None,
+      .secure = false,
+    })
+  }
+
+  pub fn clone(self: &Self, a: AllocRef) -> Result<Cookie, AllocError> {
+    return .Ok(Cookie {
+      .name = try self.name.clone(a),
+      .value = try self.value.clone(a),
+      .path = try self.path.clone(a),
+      .httpOnly = self.httpOnly,
+      .sameSite = try self.sameSite.clone(a),
+      .maxAge = self.maxAge,
+      .secure = self.secure,
+    })
+  }
+}
+
+pub fn parseCookieHeader(a: AllocRef, header: str) -> Result<Vec<StrPair>, AllocError> {
+  var out = Vec<StrPair>.new(a)
+  var pos: usize = 0
+  while (pos < header.len) {
+    var semi = header.len
+    for (var i = pos; i < header.len; i++) {
+      if (header[i] == ';') {
+        semi = i
+        break
+      }
+    }
+    var part = trimAscii(header[pos..semi])
+    if (part.len > 0) {
+      var eq = part.len
+      for (var i: usize = 0; i < part.len; i++) {
+        if (part[i] == '=') {
+          eq = i
+          break
+        }
+      }
+      if (eq > 0 && eq < part.len) {
+        var name = trimAscii(part[..eq])
+        var val = trimAscii(part[eq + 1..])
+        if (name.len > 0) {
+          var pair = try StrPair.new(a, name, val)
+          try out.push(pair)
+        }
+      }
+    }
+    pos = semi + 1
+  }
+  return .Ok(out)
+}
+
+// Attribute order matches upstream laravel-rust:
+// <name>=<value>[; Secure][; HttpOnly][; SameSite=<v>][; Path=<v>][; Max-Age=<v>]
+pub fn formatSetCookie(a: AllocRef, c: &Cookie) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.withCapacity(a, c.name.len() + c.value.len() + 64)
+  try out.pushBytes(c.name.asBytes())
+  try out.push('=')
+  try out.pushBytes(c.value.asBytes())
+  if (c.secure) {
+    try out.pushStr("; Secure")
+  }
+  if (c.httpOnly) {
+    try out.pushStr("; HttpOnly")
+  }
+  if (!c.sameSite.isEmpty()) {
+    try out.pushStr("; SameSite=")
+    try out.pushBytes(c.sameSite.asBytes())
+  }
+  if (!c.path.isEmpty()) {
+    try out.pushStr("; Path=")
+    try out.pushBytes(c.path.asBytes())
+  }
+  if let .Some(secs) = c.maxAge {
+    try out.pushStr("; Max-Age=")
+    try out.pushI64(secs)
+  }
+  return .Ok(out)
+}

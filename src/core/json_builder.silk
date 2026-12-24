@@ -1,0 +1,185 @@
+// Builds a JSON value without checking every step. The first failure is kept and
+// reported by `finish`.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import core.error { Error }
+import core.json { JDoc, JKind, JNONE }
+test import std.testing { expectStrEqual, expectTrue, testAlloc }
+
+pub owned struct Json {
+  _alloc: AllocRef,
+  _doc: JDoc,
+  _open: Vec<u32>,
+  _failure: Option<Error>,
+}
+
+impl Json {
+  /// Starts an object.
+  pub fn object(a: AllocRef) -> Json { return Json.start(a, .Object) }
+
+  /// Starts an array. Its items take an empty key.
+  pub fn array(a: AllocRef) -> Json { return Json.start(a, .Array) }
+
+  fn start(a: AllocRef, kind: JKind) -> Json {
+    var out = Json {
+      ._alloc = a, ._doc = JDoc.new(a), ._open = Vec<u32>.new(a), ._failure = .None
+    }
+    match out.container(kind) {
+      .Some(id) => {
+        out._doc.setRoot(id)
+        out.push(id)
+      },
+      .None => {},
+    }
+    return out
+  }
+
+  fn fail(self: &mut Self, e: Error) {
+    match &self._failure {
+      .Some(_) => {},
+      .None => { self._failure = .Some(e) },
+    }
+  }
+
+  fn failed(self: &Self) -> bool {
+    return match &self._failure { .Some(_) => true, .None => false }
+  }
+
+  fn container(self: &mut Self, kind: JKind) -> Option<u32> {
+    var made = kind == JKind.Object ? self._doc.object() : self._doc.array()
+    return match made {
+      .Ok(v) => .Some(v),
+      .Err(e) => {
+        self.fail(Error.fromAlloc(self._alloc, e))
+        return .None
+      },
+    }
+  }
+
+  fn push(self: &mut Self, id: u32) {
+    if let .Err(e) = self._open.push(id) { self.fail(Error.fromAlloc(self._alloc, e)) }
+  }
+
+  fn add(self: &mut Self, key: str, node: Result<u32, AllocError>) {
+    if (self.failed()) return
+    var id = match node {
+      .Ok(v) => v,
+      .Err(e) => {
+        self.fail(Error.fromAlloc(self._alloc, e))
+        return
+      },
+    }
+    var depth = self._open.len()
+    if (depth == 0) {
+      self.fail(Error.internal(self._alloc, "a JSON value was added after the last end()"))
+      return
+    }
+    var parent = *self._open.at(depth - 1)
+    var done = self._doc.kindOf(parent) == JKind.Array ? self._doc.arrPush(parent, id) : self._doc.objSet(parent, key, id)
+    if let .Err(e) = done { self.fail(Error.fromAlloc(self._alloc, e)) }
+  }
+
+  pub fn string(self: &mut Self, key: str, value: str) {
+    var node = self._doc.strVal(value)
+    self.add(key, node)
+  }
+
+  pub fn integer(self: &mut Self, key: str, value: i64) {
+    var node = self._doc.intVal(value)
+    self.add(key, node)
+  }
+
+  pub fn number(self: &mut Self, key: str, value: f64) {
+    var node = self._doc.floatVal(value)
+    self.add(key, node)
+  }
+
+  pub fn boolean(self: &mut Self, key: str, value: bool) {
+    var node = self._doc.boolVal(value)
+    self.add(key, node)
+  }
+
+  pub fn null(self: &mut Self, key: str) {
+    var node = self._doc.nullVal()
+    self.add(key, node)
+  }
+
+  /// A string, or null when there is none.
+  pub fn optional(self: &mut Self, key: str, value: Option<str>) {
+    match value {
+      .Some(s) => { self.string(key, s) },
+      .None => { self.null(key) },
+    }
+  }
+
+  /// Copies a whole document.
+  pub fn value(self: &mut Self, key: str, doc: &JDoc) {
+    if (doc.rootId() == JNONE) {
+      self.null(key)
+      return
+    }
+    var node = self._doc.copyNodeFrom(doc, doc.rootId())
+    self.add(key, node)
+  }
+
+  /// Opens a nested object, up to the matching `end`.
+  pub fn beginObject(self: &mut Self, key: str) { self.begin(key, .Object) }
+
+  /// Opens a nested array, up to the matching `end`.
+  pub fn beginArray(self: &mut Self, key: str) { self.begin(key, .Array) }
+
+  fn begin(self: &mut Self, key: str, kind: JKind) {
+    if (self.failed()) return
+    var id = match self.container(kind) { .Some(v) => v, .None => { return } }
+    self.add(key, .Ok(id))
+    self.push(id)
+  }
+
+  pub fn end(self: &mut Self) {
+    if (self.failed()) return
+    if (self._open.len() < 2) {
+      self.fail(Error.internal(self._alloc, "end() has no matching beginObject or beginArray"))
+      return
+    }
+    _ = self._open.pop()
+  }
+
+  pub fn finish(self: Self) -> Result<JDoc, Error> {
+    var whole = self
+    match whole._failure {
+      .Some(e) => { return .Err(e) },
+      .None => {},
+    }
+    if (whole._open.len() != 1) {
+      return .Err(Error.internal(whole._alloc, "a JSON object or array has no end()"))
+    }
+    return .Ok(whole._doc)
+  }
+}
+
+test "nested JSON" ! Error {
+  var a = testAlloc()
+  var j = Json.object(a)
+  j.integer("id", 7)
+  j.beginArray("tags")
+  j.string("", "a\"b")
+  j.beginObject("")
+  j.boolean("ok", true)
+  j.end()
+  j.end()
+  j.optional("gone", .None)
+  var doc = try j.finish()
+  var out = try doc.stringify(a, doc.rootId())
+  expectStrEqual(out.asStr(), "{\"id\":7,\"tags\":[\"a\\\"b\",{\"ok\":true}],\"gone\":null}")
+}
+
+test "an unbalanced JSON value is an error" {
+  var a = testAlloc()
+  var open = Json.object(a)
+  open.beginArray("x")
+  expectTrue(match open.finish() { .Ok(_) => false, .Err(_) => true })
+  var extra = Json.object(a)
+  extra.end()
+  expectTrue(match extra.finish() { .Ok(_) => false, .Err(_) => true })
+}

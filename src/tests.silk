@@ -1,0 +1,579 @@
+// The behaviour applications rely on, checked through whole requests.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.system { SystemAllocator }
+import std.text
+import lib {
+  App, Application, Blueprint, Config, Connection, Context, Env, Error, Field, JDoc, Json, Migration, Next,
+  QueryBuilder, Request, Response, Routes, SortDir, StrPair, TestClient,
+  applyBlueprint, bootWith, cacheOf, check, connection, createToken, createTokensTable, getRequestAuthUser,
+  inertia, invalid, paginate, routeUrl, rowsToJDoc, sessionFlash, sessionGetOwned, sessionInvalidate, sessionPut, sessionRegenerate, signedRoute, viewIn,
+}
+import database { Database }
+import foundation.migrations { dropAllTables, migrate, pending }
+import session { SessionState, SessionStore }
+test import std.testing { expectEqual, expectFalse, expectStrEqual, expectTrue }
+
+const KEY: str = "0123456789abcdef0123456789abcdef"
+
+fn createUsers(a: AllocRef, conn: &Connection) -> Result<bool, Error> {
+  var t = try Blueprint.new(a, "users")
+  _ = try t.id()
+  _ = try t.string("name")
+  _ = try t.string("email")
+  return applyBlueprint(conn, &t)
+}
+
+fn createCards(a: AllocRef, conn: &Connection) -> Result<bool, Error> {
+  var t = try Blueprint.new(a, "cards")
+  _ = try t.id()
+  _ = try t.string("text")
+  _ = try t.string("suit")
+  return applyBlueprint(conn, &t)
+}
+
+const TABLES: [3]Migration = {
+  { .name = "1_users", .up = createUsers },
+  { .name = "2_tokens", .up = createTokensTable },
+  { .name = "3_cards", .up = createCards },
+}
+
+fn copy(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) { .Ok(b) => .Ok(b), .Err(e) => .Err(Error.fromAlloc(a, e)) }
+}
+
+fn addCard(a: AllocRef, conn: &mut Connection, words: str, suit: str) -> Result<i64, Error> {
+  var q = try QueryBuilder.table(a, "cards")
+  _ = try q.setStr("text", words)
+  _ = try q.setStr("suit", suit)
+  _ = try q.insert(a, conn)
+  return .Ok(conn.lastInsertRowId())
+}
+
+fn welcome(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var props = Json.object(req.alloc)
+  props.string("greeting", "Hi <there>")
+  props.integer("count", 3)
+  return inertia(req, ctx, "Welcome", "Hello & welcome", props)
+}
+
+fn save(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  var a = req.alloc
+  var before = try sessionGetOwned(a, req, "theme")
+  _ = try sessionPut(req, "theme", "dark")
+  _ = try sessionFlash(req, "status", "saved")
+  var out = Json.object(a)
+  out.optional("before", match &before { .Some(b) => .Some(b.asStr()), .None => .None })
+  return Response.json(a, 200, out)
+}
+
+fn signIn(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  _ = try sessionRegenerate(req)
+  return Response.empty(req.alloc, 204)
+}
+
+fn signOut(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  _ = try sessionInvalidate(req)
+  return Response.empty(req.alloc, 204)
+}
+
+fn cardPage(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var data = Json.object(a)
+  data.string("title", "Cards & more")
+  {
+    var db = try connection(ctx)
+    var guard = db.get().lock()
+    var q = try QueryBuilder.table(a, "cards")
+    var rows = try q.get(a, guard.getMut())
+    var list = try rowsToJDoc(a, rows.asSlice())
+    data.value("cards", &list)
+  }
+  return viewIn(req, ctx, "layout", "cards.list", data)
+}
+
+fn cards(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var q = try QueryBuilder.table(a, "cards")
+  if let .Some(suit) = req.queryParam("suit") { _ = try q.whereEqStr("suit", suit) }
+  if let .Some(words) = req.queryParam("q") {
+    var columns: [1]str = { "text" }
+    _ = try q.whereOrContains(columns[..], words)
+  }
+  _ = try q.orderBy("id", SortDir.Asc)
+  var page: u64 = match req.queryParam("page") {
+    .Some(s) => match text.parseU64(s) { .Some(n) => n, .None => 1 },
+    .None => 1,
+  }
+  var db = try connection(ctx)
+  var guard = db.get().lock()
+  var url = try req.url(a)
+  var found = try paginate(a, &q, guard.getMut(), url.asStr(), page, 2)
+  return Response.jsonOwned(a, 200, try found.toJson(a))
+}
+
+const CARD: [4]Field = {
+  { .name = "text", .rules = "required|string|min:3" },
+  { .name = "suit", .rules = "required|in:cups,coins" },
+  { .name = "note", .rules = "nullable|string" },
+  { .name = "author.email", .rules = "nullable|email" },
+}
+
+fn store(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  var form = try check(req, CARD[..])
+  if (form.failed()) return invalid(req.alloc, &form.errors)
+  return Response.jsonDoc(req.alloc, 201, form.data())
+}
+
+fn link(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var params: [1]StrPair = { { .key = try copy(a, "file"), .val = try copy(a, "a b") } }
+  var locked = try signedRoute(req, ctx, "download", params[..], .Some(ctx.nowSecs + 60))
+  var plain = try routeUrl(req, ctx, "download", params[..])
+  var out = Json.object(a)
+  out.string("signed", locked.asStr())
+  out.string("plain", plain.asStr())
+  return Response.json(a, 200, out)
+}
+
+fn file(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  return Response.text(req.alloc, 200, match req.param("file") { .Some(s) => s, .None => "" })
+}
+
+fn cached(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var cache = try cacheOf(ctx)
+  if let .Some(value) = cache.get(a, "slow", ctx.nowSecs) { return Response.text(a, 200, value.asStr()) }
+  cache.put("slow", "from the cache", 30, ctx.nowSecs)
+  return Response.text(a, 200, "made now")
+}
+
+fn me(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  return Response.text(req.alloc, 200, match getRequestAuthUser(req) { .Some(u) => u.name.asStr(), .None => "" })
+}
+
+fn secret(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var hidden = try ctx.encrypter().encryptString(a, "olá")
+  var shown = try ctx.encrypter().decryptString(a, hidden.asStr())
+  return Response.text(a, 200, text.eq(hidden.asStr(), shown.asStr()) ? "not encrypted" : shown.asStr())
+}
+
+fn broken(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  return .Err(Error.internal(req.alloc, "no such table: vault"))
+}
+
+fn lost(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  return Response.text(req.alloc, 404, "nothing here")
+}
+
+fn stamp(req: &mut Request, next: &mut Next, ctx: &Context) -> Result<Response, Error> {
+  _ = ctx
+  var res = try next.run(req)
+  _ = try res.addHeader("x-stamp", "yes")
+  return .Ok(res)
+}
+
+fn webRoutes(r: &mut Routes) -> Result<bool, Error> {
+  _ = try r.get("/", "home", welcome)
+  _ = try r.get("/cards", "cards", cardPage)
+  _ = try r.post("/save", "save", save)
+  _ = try r.post("/sign-in", "sign-in", signIn)
+  _ = try r.post("/sign-out", "sign-out", signOut)
+  r.fallback(lost)
+  return .Ok(true)
+}
+
+fn apiRoutes(r: &mut Routes) -> Result<bool, Error> {
+  _ = try r.alias("stamp", stamp)
+  _ = try r.with("stamp").get("/cards", "api.cards", cards)
+  _ = try r.post("/cards", "api.cards.store", store)
+  _ = try r.get("/link", "link", link)
+  _ = try r.with("signed").get("/files/{file}", "download", file)
+  _ = try r.get("/cached", "cached", cached)
+  _ = try r.with("throttle:2,1").get("/limited", "limited", secret)
+  _ = try r.get("/broken", "broken", broken)
+  var guarded: [2]str = { "auth", "stamp" }
+  _ = try r.group("/account", guarded[..])
+  _ = try r.get("/me", "me", me)
+  return r.end()
+}
+
+fn settings(a: AllocRef, extra: str) -> Result<Config, Error> {
+  var env = Env.new(a)
+  _ = try env.parse("DB_DATABASE=:memory:\nSESSION_COOKIE=sid\nINERTIA_VERSION=v1\nAPP_NAME=Deck\n")
+  _ = try env.parse(extra)
+  var cfg = try Config.fromEnv(a, &env)
+  cfg.appKeyRaw = try copy(a, KEY)
+  return .Ok(cfg)
+}
+
+fn start(sync: SyncAllocRef, extra: str) -> Result<Application, Error> {
+  var app: App = { .web = .Some(webRoutes), .api = .Some(apiRoutes), .migrations = TABLES[..] }
+  return bootWith(sync, &app, "tests/app", try settings(sync.asAllocRef(), extra))
+}
+
+fn addCards(app: &Application) -> Result<bool, Error> {
+  var a = app.syncAlloc.asAllocRef()
+  var ctx = try app.context(1735689600)
+  var db = try connection(&ctx)
+  var guard = db.get().lock()
+  _ = try addCard(a, guard.getMut(), "ace <of> cups", "cups")
+  _ = try addCard(a, guard.getMut(), "two of cups", "cups")
+  _ = try addCard(a, guard.getMut(), "100% coins", "coins")
+  _ = try addCard(a, guard.getMut(), "king of cups", "cups")
+  return .Ok(true)
+}
+
+fn has(res: &Response, wanted: str) -> bool {
+  return match text.findStr(res.body.asStr(), wanted, 0) { .Some(_) => true, .None => false }
+}
+
+fn headerOf<'a>(res: &'a Response, name: str) -> str<'a> {
+  return match res.header(name) { .Some(v) => v, .None => "" }
+}
+
+test "health, 404 and 405" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var up = try c.get("/up")
+  expectEqual(up.status, 200)
+  var lostPage = try c.get("/nope")
+  expectEqual(lostPage.status, 404)
+  expectStrEqual(headerOf(&lostPage, "x-content-type-options"), "nosniff")
+  expectStrEqual(lostPage.body.asStr(), "nothing here")
+  var wrong = try c.json("POST", "/api/link", "{}")
+  expectEqual(wrong.status, 405)
+  expectTrue(has(&wrong, "\"message\""))
+  expectTrue(headerOf(&wrong, "allow").len > 0)
+}
+
+test "a preflight request" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  _ = try c.header("origin", "https://example.com")
+  _ = try c.header("access-control-request-method", "GET")
+  var res = try c.send("OPTIONS", "/api/cards", "")
+  expectEqual(res.status, 200)
+  expectStrEqual(headerOf(&res, "access-control-allow-origin"), "*")
+}
+
+test "only listed origins get CORS headers" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "CORS_ALLOWED_ORIGINS=https://a.test, https://b.test\n")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  _ = try c.header("origin", "https://b.test")
+  var listed = try c.get("/api/cards")
+  expectStrEqual(headerOf(&listed, "access-control-allow-origin"), "https://b.test")
+  _ = try c.header("origin", "https://c.test")
+  var other = try c.get("/api/cards")
+  expectFalse(text.eq(headerOf(&other, "access-control-allow-origin"), "https://c.test"))
+  expectFalse(text.eq(headerOf(&other, "access-control-allow-origin"), "*"))
+}
+
+test "an Inertia page" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var first = try c.get("/")
+  expectEqual(first.status, 200)
+  expectTrue(has(&first, "Hello &amp; welcome</title>"))
+  expectFalse(has(&first, "<there>"))
+
+  _ = try c.header("x-inertia", "true")
+  _ = try c.header("x-inertia-version", "v1")
+  var visit = try c.get("/")
+  expectStrEqual(headerOf(&visit, "x-inertia"), "true")
+  expectTrue(has(&visit, "\"component\":\"Welcome\""))
+  expectTrue(has(&visit, "\"count\":3"))
+  expectTrue(has(&visit, "\"name\":\"Deck\""))
+
+  _ = try c.header("x-inertia", "true")
+  _ = try c.header("x-inertia-version", "v1")
+  _ = try c.header("x-inertia-partial-component", "Welcome")
+  _ = try c.header("x-inertia-partial-data", "count")
+  var partial = try c.get("/")
+  expectTrue(has(&partial, "\"count\":3"))
+  expectFalse(has(&partial, "greeting"))
+
+  _ = try c.header("x-inertia", "true")
+  _ = try c.header("x-inertia-version", "old")
+  var stale = try c.get("/")
+  expectEqual(stale.status, 409)
+  expectStrEqual(headerOf(&stale, "x-inertia-location"), "http://127.0.0.1:8000/")
+}
+
+test "a view inside a layout" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  _ = try addCards(&app)
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var page = try c.get("/cards")
+  expectEqual(page.status, 200)
+  expectTrue(has(&page, "<title>Cards &amp; more</title><main><p>ace &lt;of&gt; cups</p>"))
+  expectTrue(has(&page, "<input type=\"hidden\" name=\"_token\""))
+}
+
+test "CSRF, session values and flashed values" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var refused = try c.json("POST", "/save", "{}")
+  expectEqual(refused.status, 403)
+
+  _ = try c.get("/")
+  var first = try c.json("POST", "/save", "{}")
+  expectEqual(first.status, 200)
+  expectStrEqual(first.body.asStr(), "{\"before\":null}")
+  var second = try c.json("POST", "/save", "{}")
+  expectStrEqual(second.body.asStr(), "{\"before\":\"dark\"}")
+
+  var next = try c.get("/")
+  expectTrue(has(&next, "saved"))
+  var after = try c.get("/")
+  expectFalse(has(&after, "saved"))
+
+  // The session ends two hours after it was last used.
+  c.now += 7201
+  _ = try c.get("/")
+  var later = try c.json("POST", "/save", "{}")
+  expectStrEqual(later.body.asStr(), "{\"before\":null}")
+}
+
+test "signing in changes the session ID and signing out empties it" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var a = app.syncAlloc.asAllocRef()
+  var c = TestClient.new(a, &app)
+  _ = try c.get("/")
+  _ = try c.json("POST", "/save", "{}")
+  var before = try copy(a, match c.cookie("sid") { .Some(v) => v, .None => "" })
+  var signedIn = try c.json("POST", "/sign-in", "{}")
+  expectEqual(signedIn.status, 204)
+  var kept = try c.json("POST", "/save", "{}")
+  expectStrEqual(kept.body.asStr(), "{\"before\":\"dark\"}")
+
+  var thief = TestClient.new(a, &app)
+  _ = try thief.setCookie("sid", before.asStr())
+  _ = try thief.get("/")
+  var stolen = try thief.json("POST", "/save", "{}")
+  expectStrEqual(stolen.body.asStr(), "{\"before\":null}")
+
+  _ = try c.json("POST", "/sign-out", "{}")
+  _ = try c.get("/")
+  var empty = try c.json("POST", "/save", "{}")
+  expectStrEqual(empty.body.asStr(), "{\"before\":null}")
+}
+
+test "signed links" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var a = app.syncAlloc.asAllocRef()
+  var c = TestClient.new(a, &app)
+  var res = try c.get("/api/link")
+  var doc = try JDoc.parse(a, res.body.asStr())
+  var plain = match doc.getStr(doc.rootId(), "plain") { .Some(s) => s, .None => "" }
+  expectStrEqual(plain, "http://127.0.0.1:8000/api/files/a%20b")
+  expectEqual((try c.get("/api/files/%FF?signature=x")).status, 400)
+  var locked = match doc.getStr(doc.rootId(), "signed") { .Some(s) => s, .None => "" }
+  expectTrue(text.startsWith(locked, "http://127.0.0.1:8000/api/files/a%20b?"))
+  var path = locked[21..]
+
+  var good = try c.get(path)
+  expectEqual(good.status, 200)
+  expectStrEqual(good.body.asStr(), "a b")
+  expectEqual((try c.get("/api/files/a%20b")).status, 403)
+  var changed = try copy(a, "/api/files/other")
+  _ = changed.pushStr(path[18..])
+  expectEqual((try c.get(changed.asStr())).status, 403)
+  c.now += 61
+  expectEqual((try c.get(path)).status, 403)
+}
+
+test "validation" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var good = try c.json("POST", "/api/cards", "{\"text\":\"  ace  \",\"suit\":\"cups\",\"note\":\"   \",\"extra\":1}")
+  expectEqual(good.status, 201)
+  expectStrEqual(good.body.asStr(), "{\"text\":\"ace\",\"suit\":\"cups\",\"note\":null}")
+  _ = try c.header("content-type", "application/x-www-form-urlencoded")
+  var form = try c.send("POST", "/api/cards", "text=+two+&suit=coins&author[email]=a@b.test")
+  expectEqual(form.status, 201)
+  expectTrue(has(&form, "\"author\":{\"email\":\"a@b.test\"}"))
+  var bad = try c.json("POST", "/api/cards", "{\"text\":\"a\",\"suit\":\"swords\",\"author\":{\"email\":\"x\"}}")
+  expectEqual(bad.status, 422)
+  expectTrue(has(&bad, "\"text\":[\"The text field must be at least 3 characters.\"]"))
+  expectTrue(has(&bad, "\"suit\":[\"The selected suit is invalid.\"]"))
+  expectTrue(has(&bad, "\"author.email\":["))
+}
+
+test "pages, filters and search" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  _ = try addCards(&app)
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var last = try c.get("/api/cards?suit=cups&page=2")
+  expectStrEqual(headerOf(&last, "x-stamp"), "yes")
+  expectTrue(has(&last, "\"current_page\":2,\"data\":[{\"id\":4,"))
+  expectTrue(has(&last, "\"total\":3"))
+  // A percent sign in a search is text, not a wildcard.
+  var search = try c.get("/api/cards?q=0%25")
+  expectTrue(has(&search, "\"total\":1"))
+  expectTrue(has(&search, "100% coins"))
+}
+
+test "cache entries expire" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  expectStrEqual((try c.get("/api/cached")).body.asStr(), "made now")
+  expectStrEqual((try c.get("/api/cached")).body.asStr(), "from the cache")
+  c.now += 31
+  expectStrEqual((try c.get("/api/cached")).body.asStr(), "made now")
+}
+
+test "throttling and encryption" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var first = try c.get("/api/limited")
+  expectStrEqual(first.body.asStr(), "olá")
+  expectStrEqual(headerOf(&first, "x-ratelimit-limit"), "2")
+  expectStrEqual(headerOf(&first, "x-ratelimit-remaining"), "1")
+  expectEqual((try c.get("/api/limited")).status, 200)
+  var third = try c.get("/api/limited")
+  expectEqual(third.status, 429)
+  expectTrue(headerOf(&third, "retry-after").len > 0)
+  c.now += 61
+  expectEqual((try c.get("/api/limited")).status, 200)
+}
+
+test "access tokens" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var a = app.syncAlloc.asAllocRef()
+  var token = ByteBuf.new(a)
+  _ = token.pushStr("Bearer ")
+  {
+    var ctx = try app.context(1735689600)
+    var db = try connection(&ctx)
+    var guard = db.get().lock()
+    _ = try guard.getMut().exec("INSERT INTO users (id, name, email) VALUES (7, 'Ada', 'ada@example.com')")
+    var made = try createToken(a, guard.getMut(), 7, "laptop", "[]", 0)
+    _ = token.pushStr(made.asStr())
+    // The database never holds the token itself.
+    var q = try QueryBuilder.table(a, "personal_access_tokens")
+    _ = try q.whereEqStr("token", made.asStr())
+    expectEqual(try q.count(a, guard.getMut()), 0)
+  }
+  var c = TestClient.new(a, &app)
+  expectEqual((try c.get("/api/account/me")).status, 401)
+  _ = try c.header("authorization", "Bearer wrong")
+  expectEqual((try c.get("/api/account/me")).status, 401)
+  _ = try c.header("authorization", token.asStr())
+  var good = try c.get("/api/account/me")
+  expectEqual(good.status, 200)
+  expectStrEqual(good.body.asStr(), "Ada")
+  expectStrEqual(headerOf(&good, "x-stamp"), "yes")
+}
+
+test "unexpected errors show their text only in debug mode" ! Error {
+  var system = SystemAllocator.new()
+  var app = try start(system.syncAllocRef(), "")
+  var c = TestClient.new(app.syncAlloc.asAllocRef(), &app)
+  var hidden = try c.get("/api/broken")
+  expectEqual(hidden.status, 500)
+  expectFalse(has(&hidden, "vault"))
+  expectTrue(has(&hidden, "Server Error"))
+
+  var debug = try start(system.syncAllocRef(), "APP_DEBUG=true\n")
+  var d = TestClient.new(debug.syncAlloc.asAllocRef(), &debug)
+  var shown = try d.get("/api/broken")
+  expectEqual(shown.status, 500)
+  expectTrue(has(&shown, "vault"))
+}
+
+fn misspelled(r: &mut Routes) -> Result<bool, Error> {
+  return r.with("atuh").get("/account", "account", me)
+}
+
+fn unclosed(r: &mut Routes) -> Result<bool, Error> {
+  var none: [0]str = {}
+  return r.group("/admin", none[..0])
+}
+
+fn bootError(sync: SyncAllocRef, app: App, keyless: bool) -> Result<ByteBuf, Error> {
+  var a = sync.asAllocRef()
+  var cfg = try settings(a, "")
+  if (keyless) { cfg.appKeyRaw = ByteBuf.new(a) }
+  return match bootWith(sync, &app, "tests/app", cfg) {
+    .Ok(_) => copy(a, "it started"),
+    .Err(e) => copy(a, e.msg()),
+  }
+}
+
+test "mistakes stop the application at startup" ! Error {
+  var system = SystemAllocator.new()
+  var sync = system.syncAllocRef()
+  var typo = try bootError(sync, { .api = .Some(misspelled) }, false)
+  expectStrEqual(typo.asStr(), "unknown middleware 'atuh'")
+  var open = try bootError(sync, { .web = .Some(unclosed) }, false)
+  expectStrEqual(open.asStr(), "a route group has no end()")
+  var keyless = try bootError(sync, {}, true)
+  expectStrEqual(keyless.asStr(), "APP_KEY is not set. Run key:generate to create one.")
+}
+
+fn halfDone(a: AllocRef, conn: &Connection) -> Result<bool, Error> {
+  _ = try conn.exec("CREATE TABLE half (id INTEGER)")
+  return .Err(Error.db(a, "stop"))
+}
+
+const FAILING: [2]Migration = {
+  { .name = "3_cards", .up = createCards },
+  { .name = "4_half", .up = halfDone },
+}
+
+test "migrations run once, and a failed one leaves nothing" ! Error {
+  var system = SystemAllocator.new()
+  var sync = system.syncAllocRef()
+  var a = sync.asAllocRef()
+  var db = try Database.open(sync, ":memory:")
+  var conn = try db.connection()
+  var guard = conn.get().lock()
+  expectEqual((try pending(a, guard.getMut(), TABLES[..])).len(), 3)
+  expectEqual((try migrate(a, guard.getMut(), TABLES[..])).len(), 3)
+  expectEqual((try migrate(a, guard.getMut(), TABLES[..])).len(), 0)
+
+  var failed = match migrate(a, guard.getMut(), FAILING[..]) { .Ok(_) => false, .Err(_) => true }
+  expectTrue(failed)
+  var left = try pending(a, guard.getMut(), FAILING[..])
+  expectEqual(left.len(), 1)
+  expectStrEqual(*left.at(0), "4_half")
+  _ = try guard.getMut().exec("CREATE TABLE half (id INTEGER)")
+
+  _ = try dropAllTables(a, guard.getMut())
+  expectEqual((try pending(a, guard.getMut(), TABLES[..])).len(), 3)
+}
+
+test "expired sessions leave the store" ! Error {
+  var system = SystemAllocator.new()
+  var sync = system.syncAllocRef()
+  var store = SessionStore.new(sync)
+  for (var i: usize = 0; i < 1200; i++) {
+    var state = try SessionState.new(sync)
+    var saved = try state.finalizeForSave()
+    _ = try store.write(&mut saved, i < 1000 ? 0 : 1000, 100)
+  }
+  expectTrue(store.len() <= 200)
+}

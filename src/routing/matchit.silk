@@ -1,0 +1,903 @@
+// Compressed radix tree router faithful to matchit 0.8.4 using an index-based arena.
+import std.mem.allocator { AllocRef }
+import std.mem.ops { replace, take }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import core.error { Error }
+import core.str { StrPair }
+
+pub const NODE_STATIC: u8 = 0
+pub const NODE_ROOT: u8 = 1
+pub const NODE_PARAM: u8 = 2
+pub const NODE_CATCH_ALL: u8 = 3
+
+pub owned struct RadixNode<T> {
+  pub prefix: ByteBuf,
+  pub escaped: Vec<usize>,
+  pub nodeType: u8,
+  pub indices: ByteBuf,
+  pub children: Vec<u32>,
+  pub paramChild: Option<u32>,
+  pub catchAllChild: Option<u32>,
+  pub value: Option<T>,
+  pub remapping: Vec<ByteBuf>,
+  pub priority: u32,
+}
+
+pub owned struct MatchResult<T> {
+  pub value: T,
+  pub params: Vec<StrPair>,
+}
+
+pub owned struct RadixTree<T> {
+  alloc: AllocRef,
+  nodes: Vec<RadixNode<T>>,
+}
+
+unsafe impl<T: Send> Send for RadixNode<T> {}
+unsafe impl<T: Sync> Sync for RadixNode<T> {}
+unsafe impl<T: Send> Send for MatchResult<T> {}
+unsafe impl<T: Sync> Sync for MatchResult<T> {}
+unsafe impl<T: Send> Send for RadixTree<T> {}
+unsafe impl<T: Sync> Sync for RadixTree<T> {}
+
+pub owned struct UnescapedRoute {
+  pub bytes: ByteBuf,
+  pub escaped: Vec<usize>,
+}
+
+pub struct ParamRange {
+  pub start: usize,
+  pub end: usize,
+}
+
+pub struct SkippedFrame {
+  pub nodeIdx: u32,
+  pub pathOff: usize,
+  pub paramsLen: usize,
+}
+
+pub struct WildcardSpan {
+  pub start: usize,
+  pub end: usize,
+}
+
+pub fn oom(a: AllocRef) -> Error {
+  return Error.fromKind(a, .OutOfMemory, "out of memory")
+}
+
+pub fn routeErr(a: AllocRef, msg: str) -> Error {
+  return Error.internal(a, msg)
+}
+
+pub fn isEscapedIn(escaped: &[usize], idx: usize) -> bool {
+  for (var i: usize = 0; i < escaped.len; i++) {
+    if (escaped[i] == idx) {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn sliceEscaped(a: AllocRef, escaped: &[usize], start: usize, end: usize) -> Result<Vec<usize>, Error> {
+  var out = Vec<usize>.new(a)
+  for (var i: usize = 0; i < escaped.len; i++) {
+    const pos = escaped[i]
+    if (pos >= start && pos < end) {
+      match out.push(pos - start) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+    }
+  }
+  return .Ok(out)
+}
+
+pub fn makeEmptyNode<T>(a: AllocRef, nodeType: u8) -> RadixNode<T> {
+  return RadixNode<T> {
+    .prefix = ByteBuf.new(a),
+    .escaped = Vec<usize>.new(a),
+    .nodeType = nodeType,
+    .indices = ByteBuf.new(a),
+    .children = Vec<u32>.new(a),
+    .paramChild = .None,
+    .catchAllChild = .None,
+    .value = .None,
+    .remapping = Vec<ByteBuf>.new(a),
+    .priority = 0,
+  }
+}
+
+/// Unescape `{{` and `}}` into literal `{` and `}`, recording their positions.
+pub fn unescapeRoute(a: AllocRef, raw: str) -> Result<UnescapedRoute, Error> {
+  var bytes = match ByteBuf.withCapacity(a, raw.len) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(oom(a)) },
+  }
+  var escaped = Vec<usize>.new(a)
+  var i: usize = 0
+  while (i < raw.len) {
+    const c = raw[i]
+    if ((c == '{' || c == '}') && i + 1 < raw.len && raw[i + 1] == c) {
+      const pos = bytes.len()
+      match bytes.push(c) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      match escaped.push(pos) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      i += 2
+    } else {
+      match bytes.push(c) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      i += 1
+    }
+  }
+  return .Ok(UnescapedRoute { .bytes = bytes, .escaped = escaped })
+}
+
+/// Find the next unescaped `{...}` wildcard starting at `from` (matches matchit 0.8.4 find_wildcard).
+pub fn findWildcard(a: AllocRef, bytes: &[u8], escaped: &[usize], from: usize) -> Result<Option<WildcardSpan>, Error> {
+  var start = from
+  while (start < bytes.len) {
+    const c = bytes[start]
+    if (c == '}' && !isEscapedIn(escaped, start)) {
+      return .Err(routeErr(a, "unmatched closing brace in route pattern"))
+    }
+    if (c != '{' || isEscapedIn(escaped, start)) {
+      start += 1
+      continue
+    }
+    if (start + 1 < bytes.len && bytes[start + 1] == '}') {
+      return .Err(routeErr(a, "empty route parameter name"))
+    }
+    var i = start + 2
+    while (i < bytes.len) {
+      const inner = bytes[i]
+      if (inner == '}') {
+        if (isEscapedIn(escaped, i)) {
+          i += 1
+          continue
+        }
+        if (bytes[i - 1] == '*') {
+          return .Err(routeErr(a, "empty catch-all parameter name"))
+        }
+        if (i + 1 < bytes.len && bytes[i + 1] != '/') {
+          return .Err(routeErr(a, "invalid text after route parameter"))
+        }
+        return .Ok(.Some(WildcardSpan { .start = start, .end = i + 1 }))
+      }
+      if (inner == '*' || inner == '/') {
+        return .Err(routeErr(a, "invalid character inside route parameter name"))
+      }
+      i += 1
+    }
+    return .Err(routeErr(a, "unmatched opening brace in route pattern"))
+  }
+  return .Ok(.None)
+}
+
+/// Normalize non-catch-all parameter names to `{a}`, `{b}`, ... and record original names for remapping.
+pub fn normalizeParams(a: AllocRef, route: &mut UnescapedRoute) -> Result<Vec<ByteBuf>, Error> {
+  var remapping = Vec<ByteBuf>.new(a)
+  var start: usize = 0
+  var nextName: u8 = 'a'
+
+  while (true) {
+    const wcOpt = try findWildcard(a, route.bytes.asBytes(), route.escaped.asSlice(), start)
+    const wc = match wcOpt {
+      .Some(s) => s,
+      .None => { return .Ok(remapping) },
+    }
+    if (wc.end - wc.start < 2) {
+      return .Err(routeErr(a, "invalid route parameter"))
+    }
+    const rawSlice = route.bytes.asBytes()
+    if (rawSlice[wc.start + 1] == '*') {
+      start = wc.end
+      continue
+    }
+    // Extract original parameter name between '{' and '}'.
+    const orig = match ByteBuf.fromSlice(a, rawSlice[wc.start + 1..wc.end - 1]) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oom(a)) },
+    }
+    match remapping.push(orig) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+
+    if (nextName > 'z') {
+      return .Err(routeErr(a, "too many route parameters (max 26)"))
+    }
+    var repl: [3]u8 = { '{', nextName, '}' }
+    nextName = @cast<u8>(nextName + 1)
+
+    // Rebuild bytes with replacement and shift escaped indices beyond wc.end.
+    const oldLen = wc.end - wc.start
+    const tailLen = rawSlice.len - wc.end
+    var newBytes = match ByteBuf.withCapacity(a, wc.start + 3 + tailLen) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oom(a)) },
+    }
+    match newBytes.pushBytes(rawSlice[0..wc.start]) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+    match newBytes.pushBytes(&repl) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+    match newBytes.pushBytes(rawSlice[wc.end..]) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+
+    var newEscaped = Vec<usize>.new(a)
+    const oldEsc = route.escaped.asSlice()
+    for (var k: usize = 0; k < oldEsc.len; k++) {
+      const pos = oldEsc[k]
+      if (pos < wc.start) {
+        match newEscaped.push(pos) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      } else if (pos >= wc.end) {
+        const shifted = (pos + 3) - oldLen
+        match newEscaped.push(shifted) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+      }
+    }
+    route.bytes = newBytes
+    route.escaped = newEscaped
+    start = wc.start + 3
+  }
+}
+
+pub fn findIndexByte(indices: &[u8], ch: u8) -> Option<usize> {
+  for (var i: usize = 0; i < indices.len; i++) {
+    if (indices[i] == ch) {
+      return .Some(i)
+    }
+  }
+  return .None
+}
+
+pub fn bytesEqual(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false
+  }
+  for (var i: usize = 0; i < a.len; i++) {
+    if (a[i] != b[i]) {
+      return false
+    }
+  }
+  return true
+}
+
+pub fn buildParams(a: AllocRef, fullPath: str, ranges: &[ParamRange], remapping: &[ByteBuf],
+  catchAllKey: Option<&[u8]>, catchAllStart: usize) -> Result<Vec<StrPair>, Error> {
+  var out = Vec<StrPair>.new(a)
+  for (var i: usize = 0; i < ranges.len; i++) {
+    if (i >= remapping.len) {
+      return .Err(routeErr(a, "route parameter remapping mismatch"))
+    }
+    const r = ranges[i]
+    const k = match remapping[i].clone(a) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oom(a)) },
+    }
+    const v = match ByteBuf.fromStr(a, fullPath[r.start..r.end]) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oom(a)) },
+    }
+    match out.push(StrPair { .key = k, .val = v }) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+  }
+  match catchAllKey {
+    .Some(keyBytes) => {
+      const k = match ByteBuf.fromSlice(a, keyBytes) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(oom(a)) },
+      }
+      const v = match ByteBuf.fromStr(a, fullPath[catchAllStart..]) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(oom(a)) },
+      }
+      match out.push(StrPair { .key = k, .val = v }) { .Ok(_) => {}, .Err(_) => { return .Err(oom(a)) } }
+    },
+    .None => {},
+  }
+  return .Ok(out)
+}
+
+impl<T> RadixTree<T> {
+  pub fn new(a: AllocRef) -> Self {
+    var nodes = Vec<RadixNode<T>>.new(a)
+    _ = nodes.push(makeEmptyNode<T>(a, NODE_ROOT))
+    return RadixTree<T> { .alloc = a, .nodes = nodes }
+  }
+
+  fn nodeMut(self: &mut Self, idx: u32) -> &mut RadixNode<T> {
+    return &mut self.nodes.asMutSlice()[@cast<usize>(idx)]
+  }
+
+  fn allocNode(self: &mut Self, node: RadixNode<T>) -> Result<u32, Error> {
+    const idx = self.nodes.len()
+    if (idx >= 0xFFFFFFFFusize) {
+      return .Err(routeErr(self.alloc, "radix tree node limit exceeded"))
+    }
+    match self.nodes.push(node) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(oom(self.alloc)) },
+    }
+    return .Ok(@cast<u32>(idx))
+  }
+
+  /// Insert `route[from..]` rooted at `nodeIdx`, returning the terminal node index holding `val`.
+  fn insertRoute(self: &mut Self, startNodeIdx: u32, routeBytes: &[u8], routeEsc: &[usize],
+    from: usize, val: T) -> Result<u32, Error> {
+    var curIdx = startNodeIdx
+    var pos = from
+
+    while (true) {
+      const wcOpt = try findWildcard(self.alloc, routeBytes, routeEsc, pos)
+      const wc = match wcOpt {
+        .Some(s) => s,
+        .None => {
+          const pref = match ByteBuf.fromSlice(self.alloc, routeBytes[pos..]) {
+            .Ok(b) => b,
+            .Err(_) => { return .Err(oom(self.alloc)) },
+          }
+          const esc = try sliceEscaped(self.alloc, routeEsc, pos, routeBytes.len)
+          var cur = self.nodeMut(curIdx)
+          cur.prefix = pref
+          cur.escaped = esc
+          cur.value = .Some(val)
+          return .Ok(curIdx)
+        },
+      }
+
+      // Catch-all `{*name}` must be at the very end of the route.
+      if (routeBytes[wc.start + 1] == '*') {
+        if (wc.end != routeBytes.len) {
+          return .Err(routeErr(self.alloc, "catch-all parameter must be at the end of the route"))
+        }
+        if (wc.start > pos) {
+          const pref = match ByteBuf.fromSlice(self.alloc, routeBytes[pos..wc.start]) {
+            .Ok(b) => b,
+            .Err(_) => { return .Err(oom(self.alloc)) },
+          }
+          const esc = try sliceEscaped(self.alloc, routeEsc, pos, wc.start)
+          var cur = self.nodeMut(curIdx)
+          cur.prefix = pref
+          cur.escaped = esc
+        }
+        var child = makeEmptyNode<T>(self.alloc, NODE_CATCH_ALL)
+        child.prefix = match ByteBuf.fromSlice(self.alloc, routeBytes[wc.start..wc.end]) {
+          .Ok(b) => b,
+          .Err(_) => { return .Err(oom(self.alloc)) },
+        }
+        child.value = .Some(val)
+        child.priority = 1
+        const childIdx = try self.allocNode(child)
+        self.nodeMut(curIdx).catchAllChild = .Some(childIdx)
+        return .Ok(childIdx)
+      }
+
+      // Regular `{param}` segment.
+      if (wc.start > pos) {
+        const pref = match ByteBuf.fromSlice(self.alloc, routeBytes[pos..wc.start]) {
+          .Ok(b) => b,
+          .Err(_) => { return .Err(oom(self.alloc)) },
+        }
+        const esc = try sliceEscaped(self.alloc, routeEsc, pos, wc.start)
+        var cur = self.nodeMut(curIdx)
+        cur.prefix = pref
+        cur.escaped = esc
+      }
+
+      var pChild = makeEmptyNode<T>(self.alloc, NODE_PARAM)
+      pChild.prefix = match ByteBuf.fromSlice(self.alloc, routeBytes[wc.start..wc.end]) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(oom(self.alloc)) },
+      }
+      pChild.priority = 1
+      const pChildIdx = try self.allocNode(pChild)
+      self.nodeMut(curIdx).paramChild = .Some(pChildIdx)
+      curIdx = pChildIdx
+
+      if (wc.end < routeBytes.len) {
+        var suffixNode = makeEmptyNode<T>(self.alloc, NODE_STATIC)
+        suffixNode.priority = 1
+        const suffixIdx = try self.allocNode(suffixNode)
+        var paramNode = self.nodeMut(curIdx)
+        match paramNode.indices.push(routeBytes[wc.end]) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(oom(self.alloc)) },
+        }
+        match paramNode.children.push(suffixIdx) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(oom(self.alloc)) },
+        }
+        curIdx = suffixIdx
+        pos = wc.end
+        continue
+      }
+
+      self.nodeMut(curIdx).value = .Some(val)
+      return .Ok(curIdx)
+    }
+  }
+
+  /// Increment priority of static child slot `slot` and keep static children ordered descending by priority.
+  fn updateChildPriority(self: &mut Self, parentIdx: u32, slot: usize) -> usize {
+    const childIdx = self.nodes.at(@cast<usize>(parentIdx)).children.asSlice()[slot]
+    self.nodeMut(childIdx).priority += 1
+    const newPrio = self.nodes.at(@cast<usize>(childIdx)).priority
+
+    var updated = slot
+    while (updated > 0) {
+      const prevIdx = self.nodes.at(@cast<usize>(parentIdx)).children.asSlice()[updated - 1]
+      const prevPrio = self.nodes.at(@cast<usize>(prevIdx)).priority
+      if (prevPrio >= newPrio) {
+        break
+      }
+      var cSlice = self.nodeMut(parentIdx).children.asMutSlice()
+      const tmp = cSlice[updated - 1]
+      cSlice[updated - 1] = cSlice[updated]
+      cSlice[updated] = tmp
+      updated -= 1
+    }
+    if (updated != slot) {
+      var idxBytes = self.nodeMut(parentIdx).indices.asMutBytes()
+      const moved = idxBytes[slot]
+      var k = slot
+      while (k > updated) {
+        idxBytes[k] = idxBytes[k - 1]
+        k -= 1
+      }
+      idxBytes[updated] = moved
+    }
+    return updated
+  }
+
+  /// Insert a route pattern and value into the radix tree.
+  pub fn insert(self: &mut Self, pattern: str, val: T) -> Result<bool, Error> {
+    var route = try unescapeRoute(self.alloc, pattern)
+    var remapping = try normalizeParams(self.alloc, &mut route)
+    const rBytes = route.bytes.asBytes()
+    const rEsc = route.escaped.asSlice()
+
+    // Ensure root exists and bump root priority.
+    var rootEmpty = false
+    {
+      var root = self.nodeMut(0)
+      root.priority += 1
+      rootEmpty = root.prefix.isEmpty() && root.children.isEmpty() &&
+        match root.paramChild { .None => true, .Some(_) => false } &&
+        match root.catchAllChild { .None => true, .Some(_) => false } &&
+        match root.value { .None => true, .Some(_) => false }
+    }
+
+    if (rootEmpty) {
+      const lastIdx = try self.insertRoute(0, rBytes, rEsc, 0, val)
+      self.nodeMut(lastIdx).remapping = remapping
+      self.nodeMut(0).nodeType = NODE_ROOT
+      return .Ok(true)
+    }
+
+    var curIdx: u32 = 0
+    var pos: usize = 0
+
+    while (true) {
+      const curPrefixLen = self.nodes.at(@cast<usize>(curIdx)).prefix.len()
+      const remLen = rBytes.len - pos
+      const maxLen = (remLen < curPrefixLen) ? remLen : curPrefixLen
+
+      var common: usize = 0
+      {
+        const curNode = self.nodes.at(@cast<usize>(curIdx))
+        const curPref = curNode.prefix.asBytes()
+        const curEsc = curNode.escaped.asSlice()
+        while (common < maxLen) {
+          if (rBytes[pos + common] != curPref[common] ||
+            isEscapedIn(rEsc, pos + common) != isEscapedIn(curEsc, common)) {
+            break
+          }
+          common += 1
+        }
+      }
+
+      // Split/fork the current node when its compressed prefix exceeds the common prefix.
+      if (curPrefixLen > common) {
+        const suffixPrefix = match ByteBuf.fromSlice(self.alloc, self.nodes.at(@cast<usize>(curIdx)).prefix.asBytes()[common..]) {
+          .Ok(b) => b,
+          .Err(_) => { return .Err(oom(self.alloc)) },
+        }
+        const suffixEsc = try sliceEscaped(self.alloc, self.nodes.at(@cast<usize>(curIdx)).escaped.asSlice(), common, curPrefixLen)
+        const firstSuffixByte = self.nodes.at(@cast<usize>(curIdx)).prefix.asBytes()[common]
+        const keptPrefix = match ByteBuf.fromSlice(self.alloc, self.nodes.at(@cast<usize>(curIdx)).prefix.asBytes()[0..common]) {
+          .Ok(b) => b,
+          .Err(_) => { return .Err(oom(self.alloc)) },
+        }
+        const keptEsc = try sliceEscaped(self.alloc, self.nodes.at(@cast<usize>(curIdx)).escaped.asSlice(), 0, common)
+
+        var newIndices = ByteBuf.new(self.alloc)
+        match newIndices.push(firstSuffixByte) { .Ok(_) => {}, .Err(_) => { return .Err(oom(self.alloc)) } }
+
+        var oldValue: Option<T> = .None
+        var oldIndices = ByteBuf.new(self.alloc)
+        var oldChildren = Vec<u32>.new(self.alloc)
+        var oldParam: Option<u32> = .None
+        var oldCatchAll: Option<u32> = .None
+        var oldRemapping = Vec<ByteBuf>.new(self.alloc)
+        var oldPriority: u32 = 0
+
+        const a = self.alloc
+        {
+          var cur = self.nodeMut(curIdx)
+          oldValue = take<T>(&mut cur.value)
+          oldIndices = replace<ByteBuf>(&mut cur.indices, newIndices)
+          oldChildren = replace<Vec<u32>>(&mut cur.children, Vec<u32>.new(a))
+          oldParam = replace<Option<u32>>(&mut cur.paramChild, .None)
+          oldCatchAll = replace<Option<u32>>(&mut cur.catchAllChild, .None)
+          oldRemapping = replace<Vec<ByteBuf>>(&mut cur.remapping, Vec<ByteBuf>.new(a))
+          oldPriority = cur.priority - 1
+          cur.prefix = keptPrefix
+          cur.escaped = keptEsc
+        }
+
+        const child = RadixNode<T> {
+          .prefix = suffixPrefix,
+          .escaped = suffixEsc,
+          .nodeType = NODE_STATIC,
+          .indices = oldIndices,
+          .children = oldChildren,
+          .paramChild = oldParam,
+          .catchAllChild = oldCatchAll,
+          .value = oldValue,
+          .remapping = oldRemapping,
+          .priority = oldPriority,
+        }
+        const childIdx = try self.allocNode(child)
+        match self.nodeMut(curIdx).children.push(childIdx) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(oom(self.alloc)) },
+        }
+        continue
+      }
+
+      // Exact match with the current node.
+      if (remLen == common) {
+        var cur = self.nodeMut(curIdx)
+        match cur.value {
+          .Some(_) => {
+            return .Err(routeErr(self.alloc, "route conflict: duplicate route pattern"))
+          },
+          .None => {},
+        }
+        cur.value = .Some(val)
+        cur.remapping = remapping
+        return .Ok(true)
+      }
+
+      // Descend into a child for the remaining suffix.
+      pos += common
+      const nextByte = rBytes[pos]
+      const curType = self.nodes.at(@cast<usize>(curIdx)).nodeType
+      const curChildCount = self.nodes.at(@cast<usize>(curIdx)).children.len()
+
+      // After a Param node, the only static child starts with '/'.
+      if (curType == NODE_PARAM && curChildCount == 1) {
+        const nextChildIdx = self.nodes.at(@cast<usize>(curIdx)).children.asSlice()[0]
+        self.nodeMut(nextChildIdx).priority += 1
+        curIdx = nextChildIdx
+        continue
+      }
+
+      // Search static children matching `nextByte`.
+      var matchedSlot: Option<usize> = .None
+      if (!((nextByte == '{' || nextByte == '}') && !isEscapedIn(rEsc, pos))) {
+        matchedSlot = findIndexByte(self.nodes.at(@cast<usize>(curIdx)).indices.asBytes(), nextByte)
+      }
+      match matchedSlot {
+        .Some(slot) => {
+          const updatedSlot = self.updateChildPriority(curIdx, slot)
+          curIdx = self.nodes.at(@cast<usize>(curIdx)).children.asSlice()[updatedSlot]
+          continue
+        },
+        .None => {},
+      }
+
+      // Non-wildcard suffix: create a new static child (unless current is catch-all).
+      if ((nextByte != '{' || isEscapedIn(rEsc, pos)) && curType != NODE_CATCH_ALL) {
+        var newChild = makeEmptyNode<T>(self.alloc, NODE_STATIC)
+        const newChildIdx = try self.allocNode(newChild)
+        var slot: usize = 0
+        {
+          var cur = self.nodeMut(curIdx)
+          slot = cur.children.len()
+          match cur.indices.push(nextByte) { .Ok(_) => {}, .Err(_) => { return .Err(oom(self.alloc)) } }
+          match cur.children.push(newChildIdx) { .Ok(_) => {}, .Err(_) => { return .Err(oom(self.alloc)) } }
+        }
+        _ = self.updateChildPriority(curIdx, slot)
+        const lastIdx = try self.insertRoute(newChildIdx, rBytes, rEsc, pos, val)
+        self.nodeMut(lastIdx).remapping = remapping
+        return .Ok(true)
+      }
+
+      // Wildcard suffix: check existing param or catch-all child for compatibility.
+      const existingParam = self.nodes.at(@cast<usize>(curIdx)).paramChild
+      const existingCatchAll = self.nodes.at(@cast<usize>(curIdx)).catchAllChild
+
+      match existingCatchAll {
+        .Some(_) => {
+          return .Err(routeErr(self.alloc, "route conflict with catch-all route"))
+        },
+        .None => {},
+      }
+      match existingParam {
+        .Some(pIdx) => {
+          const pPrefLen = self.nodes.at(@cast<usize>(pIdx)).prefix.len()
+          if (rBytes.len - pos >= pPrefLen) {
+            if (!bytesEqual(rBytes[pos..pos + pPrefLen], self.nodes.at(@cast<usize>(pIdx)).prefix.asBytes())) {
+              return .Err(routeErr(self.alloc, "route conflict with wildcard parameter"))
+            }
+          } else {
+            return .Err(routeErr(self.alloc, "route conflict with wildcard parameter"))
+          }
+          self.nodeMut(pIdx).priority += 1
+          curIdx = pIdx
+          continue
+        },
+        .None => {},
+      }
+
+      // No existing wildcard child; insert wildcard route directly under curIdx.
+      const lastIdx = try self.insertRoute(curIdx, rBytes, rEsc, pos, val)
+      self.nodeMut(lastIdx).remapping = remapping
+      return .Ok(true)
+    }
+  }
+
+  /// Match `path` against the radix tree with priority ordering and wildcard backtracking.
+  pub fn at(self: &Self, a: AllocRef, path: str) -> Option<MatchResult<T>> {
+    static if (!Type.isCopy<T>()) {
+      @compileError("RadixTree.at requires Copy values")
+    }
+    var curIdx: u32 = 0
+    var pathOff: usize = 0
+    var backtracking = false
+    var paramRanges = Vec<ParamRange>.new(a)
+    var skipped = Vec<SkippedFrame>.new(a)
+
+    while (true) {
+      const cur = self.nodes.at(@cast<usize>(curIdx))
+      const pref = cur.prefix.asBytes()
+      const remLen = path.len - pathOff
+
+      // Case 1: remaining path is at most this node's prefix length.
+      if (remLen <= pref.len) {
+        if (bytesEqual(path[pathOff..], pref)) {
+          match cur.value {
+            .Some(v) => {
+              match buildParams(a, path, paramRanges.asSlice(), cur.remapping.asSlice(), .None, 0) {
+                .Ok(params) => { return .Some(MatchResult<T> { .value = v, .params = params }) },
+                .Err(_) => { return .None },
+              }
+            },
+            .None => {},
+          }
+        }
+        // Backtrack to last skipped wildcard node whose path offset covers current offset.
+        var didBacktrack = false
+        while (true) {
+          match skipped.pop() {
+            .None => { break },
+            .Some(frame) => {
+              if (frame.pathOff <= pathOff) {
+                curIdx = frame.nodeIdx
+                pathOff = frame.pathOff
+                paramRanges.truncate(frame.paramsLen)
+                backtracking = true
+                didBacktrack = true
+                break
+              }
+            },
+          }
+        }
+        if (didBacktrack) { continue }
+        return .None
+      }
+
+      // Case 2: remaining path is longer than this node's prefix.
+      if (!bytesEqual(path[pathOff..pathOff + pref.len], pref)) {
+        var didBacktrack = false
+        while (true) {
+          match skipped.pop() {
+            .None => { break },
+            .Some(frame) => {
+              if (frame.pathOff <= pathOff) {
+                curIdx = frame.nodeIdx
+                pathOff = frame.pathOff
+                paramRanges.truncate(frame.paramsLen)
+                backtracking = true
+                didBacktrack = true
+                break
+              }
+            },
+          }
+        }
+        if (didBacktrack) { continue }
+        return .None
+      }
+
+      const prevOff = pathOff
+      pathOff += pref.len
+
+      const hasWild = match cur.paramChild { .Some(_) => true, .None => false } ||
+        match cur.catchAllChild { .Some(_) => true, .None => false }
+
+      // Try static children first unless backtracking.
+      if (!backtracking) {
+        match findIndexByte(cur.indices.asBytes(), path[pathOff]) {
+          .Some(slot) => {
+            if (hasWild) {
+              _ = skipped.push(SkippedFrame {
+                .nodeIdx = curIdx,
+                .pathOff = prevOff,
+                .paramsLen = paramRanges.len(),
+              })
+            }
+            curIdx = cur.children.asSlice()[slot]
+            continue
+          },
+          .None => {},
+        }
+      }
+
+      // No matching static child: try wildcard child or backtrack.
+      if (!hasWild) {
+        var didBacktrack = false
+        while (true) {
+          match skipped.pop() {
+            .None => { break },
+            .Some(frame) => {
+              if (frame.pathOff <= pathOff) {
+                curIdx = frame.nodeIdx
+                pathOff = frame.pathOff
+                paramRanges.truncate(frame.paramsLen)
+                backtracking = true
+                didBacktrack = true
+                break
+              }
+            },
+          }
+        }
+        if (didBacktrack) { continue }
+        return .None
+      }
+
+      match cur.paramChild {
+        .Some(pIdx) => {
+          const pNode = self.nodes.at(@cast<usize>(pIdx))
+          var slashPos: Option<usize> = .None
+          for (var j = pathOff; j < path.len; j++) {
+            if (path[j] == '/') {
+              slashPos = .Some(j)
+              break
+            }
+          }
+          match slashPos {
+            .None => {
+              match pNode.value {
+                .Some(v) => {
+                  _ = paramRanges.push(ParamRange { .start = pathOff, .end = path.len })
+                  match buildParams(a, path, paramRanges.asSlice(), pNode.remapping.asSlice(), .None, 0) {
+                    .Ok(params) => { return .Some(MatchResult<T> { .value = v, .params = params }) },
+                    .Err(_) => { return .None },
+                  }
+                },
+                .None => {
+                  var didBacktrack = false
+                  while (true) {
+                    match skipped.pop() {
+                      .None => { break },
+                      .Some(frame) => {
+                        if (frame.pathOff <= pathOff) {
+                          curIdx = frame.nodeIdx
+                          pathOff = frame.pathOff
+                          paramRanges.truncate(frame.paramsLen)
+                          backtracking = true
+                          didBacktrack = true
+                          break
+                        }
+                      },
+                    }
+                  }
+                  if (didBacktrack) { continue }
+                  return .None
+                },
+              }
+            },
+            .Some(slashIdx) => {
+              if (pNode.children.len() == 1) {
+                _ = paramRanges.push(ParamRange { .start = pathOff, .end = slashIdx })
+                pathOff = slashIdx
+                curIdx = pNode.children.asSlice()[0]
+                backtracking = false
+                continue
+              }
+              var didBacktrack = false
+              while (true) {
+                match skipped.pop() {
+                  .None => { break },
+                  .Some(frame) => {
+                    if (frame.pathOff <= pathOff) {
+                      curIdx = frame.nodeIdx
+                      pathOff = frame.pathOff
+                      paramRanges.truncate(frame.paramsLen)
+                      backtracking = true
+                      didBacktrack = true
+                      break
+                    }
+                  },
+                }
+              }
+              if (didBacktrack) { continue }
+              return .None
+            },
+          }
+        },
+        .None => {},
+      }
+
+      match cur.catchAllChild {
+        .Some(cIdx) => {
+          const cNode = self.nodes.at(@cast<usize>(cIdx))
+          match cNode.value {
+            .Some(v) => {
+              const cp = cNode.prefix.asBytes()
+              const keySlice = (cp.len >= 3) ? cp[2..cp.len - 1] : cp[0..0]
+              match buildParams(a, path, paramRanges.asSlice(), cNode.remapping.asSlice(), .Some(keySlice), pathOff) {
+                .Ok(params) => { return .Some(MatchResult<T> { .value = v, .params = params }) },
+                .Err(_) => { return .None },
+              }
+            },
+            .None => { return .None },
+          }
+        },
+        .None => { return .None },
+      }
+    }
+  }
+
+  pub fn nodeCount(self: &Self) -> usize {
+    return self.nodes.len()
+  }
+
+  fn checkNodePriorities(self: &Self, idx: u32) -> Option<u32> {
+    const n = self.nodes.at(@cast<usize>(idx))
+    var sum: u32 = 0
+    const ch = n.children.asSlice()
+    for (var i: usize = 0; i < ch.len; i++) {
+      match self.checkNodePriorities(ch[i]) {
+        .Some(p) => { sum += p },
+        .None => { return .None },
+      }
+    }
+    match n.paramChild {
+      .Some(pIdx) => {
+        match self.checkNodePriorities(pIdx) {
+          .Some(p) => { sum += p },
+          .None => { return .None },
+        }
+      },
+      .None => {},
+    }
+    match n.catchAllChild {
+      .Some(cIdx) => {
+        match self.checkNodePriorities(cIdx) {
+          .Some(p) => { sum += p },
+          .None => { return .None },
+        }
+      },
+      .None => {},
+    }
+    match n.value {
+      .Some(_) => { sum += 1 },
+      .None => {},
+    }
+    if (n.priority != sum) {
+      return .None
+    }
+    return .Some(sum)
+  }
+
+  /// Verify that every node's priority equals the count of routes in its subtree.
+  pub fn checkPriorities(self: &Self) -> bool {
+    if (self.nodes.isEmpty()) {
+      return true
+    }
+    match self.checkNodePriorities(0) {
+      .Some(_) => { return true },
+      .None => { return false },
+    }
+  }
+}

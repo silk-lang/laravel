@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # Bump the release and its archive hash together. Both come from
+  # https://releases.silklang.org/releases.json.
+  SILK_RELEASE: 11707-89fe9cefcced
+  SILK_SHA256: 4542c1070461fa7832c098cd8266d435bdbd03f154b23eabf3e927be9e2a5d88
+
+jobs:
+  test:
+    name: Linux x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Silk
+        run: |
+          mkdir -p "$RUNNER_TEMP/silk"
+          curl -fsSL --retry 3 "https://releases.silklang.org/$SILK_RELEASE/silk-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/silk.tar.gz"
+          echo "$SILK_SHA256  $RUNNER_TEMP/silk.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/silk.tar.gz" -C "$RUNNER_TEMP/silk"
+          echo "$RUNNER_TEMP/silk/bin" >> "$GITHUB_PATH"
+      - name: Check formatting
+        run: silk fmt --check src tasks.silk starter/src starter/tasks.silk
+      - name: Test the framework
+        run: silk test
+      - name: Test the starter application
+        run: silk test
+        working-directory: starter
+      - name: Serve the starter application
+        working-directory: starter
+        run: |
+          cp .env.example .env
+          silk build
+          app=.silk-cache/out/journal
+          "$app" key:generate
+          "$app" migrate --seed > /dev/null
+          "$app" serve --port 8000 &
+          server=$!
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/ | grep -q "Tea for slow afternoons"
+          kill "$server"
+          wait "$server"

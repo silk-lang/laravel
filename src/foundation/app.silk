@@ -1,0 +1,190 @@
+// Describes an application and starts it.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs.host { exists, mkdirAll, walkFiles }
+import std.mem.allocator { AllocRef, SyncAllocRef, createInit }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
+import std.text
+import cache { CacheRepository, MemoryStore, RateLimiter }
+import core { Config, Container, Encrypter, Env, Error }
+import database { Connection, Database }
+import http { Application, TrustProxies }
+import session { SessionStore }
+import view { TemplateEngine }
+import foundation.migrations { Migration, migrate }
+import foundation.routes { Routes }
+import foundation.services { SERVICES_KEY, Services, dropServices }
+
+pub type RoutesFn = *fn(&mut Routes) -> Result<bool, Error>
+
+pub struct App {
+  /// Routes with encrypted cookies, sessions and CSRF protection.
+  pub web: Option<RoutesFn>,
+  /// Routes under `/api` that answer errors as JSON.
+  pub api: Option<RoutesFn>,
+  pub migrations: []const Migration,
+  /// Fills the database for `db:seed`.
+  pub seed: Option<*fn(AllocRef, &mut Connection) -> Result<bool, Error>>,
+  /// Changes settings after the environment is read.
+  pub configure: Option<*fn(&mut Config, &Env) -> Result<bool, Error>>,
+  /// Adds services of the application's own.
+  pub provide: Option<*fn(&mut Container) -> Result<bool, Error>>,
+}
+
+fn join(a: AllocRef, base: str, rest: str) -> Result<ByteBuf, Error> {
+  var out = match ByteBuf.fromStr(a, base) { .Ok(b) => b, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+  if (base.len > 0 && base[base.len - 1] != '/') {
+    if let .Err(e) = out.push('/') { return .Err(Error.fromAlloc(a, e)) }
+  }
+  if let .Err(e) = out.pushStr(rest) { return .Err(Error.fromAlloc(a, e)) }
+  return .Ok(out)
+}
+
+/// Reads `<base>/.env` and the process environment.
+pub fn readConfig(a: AllocRef, app: &App, base: str) -> Result<Config, Error> {
+  var path = try join(a, base, ".env")
+  var env = try Env.load(a, path.asStr())
+  var cfg = try Config.fromEnv(a, &env)
+  match app.configure {
+    .Some(f) => { _ = try f(&mut cfg, &env) },
+    .None => {},
+  }
+  return .Ok(cfg)
+}
+
+/// Opens the configured database. The directory of a new file is created.
+pub fn openDatabase(sync: SyncAllocRef, cfg: &Config, base: str) -> Result<Database, Error> {
+  var a = sync.asAllocRef()
+  var path = cfg.dbPath.asStr()
+  if (text.startsWith(path, "sqlite://")) { path = path[9..] }
+  if (path.len == 0) return .Err(Error.internal(a, "DB_DATABASE is empty"))
+  if (text.eq(path, ":memory:") || path[0] == '/') {
+    return Database.open(sync, path)
+  }
+  var full = try join(a, base, path)
+  match text.rfindByte(full.asStr(), '/') {
+    .Some(slash) => {
+      if (slash > 0) {
+        if let .Err(_) = mkdirAll(a, full.asStr()[..slash]) {
+          return .Err(Error.internal(a, "the database directory can't be created"))
+        }
+      }
+    },
+    .None => {},
+  }
+  return Database.open(sync, full.asStr())
+}
+
+/// `resources/views/articles/show.html` becomes the view `articles.show`.
+fn loadViews(a: AllocRef, engine: &TemplateEngine, base: str) -> Result<bool, Error> {
+  var dir = try join(a, base, "resources/views")
+  if (!exists(a, dir.asStr())) return .Ok(true)
+  var files = match walkFiles(a, dir.asStr(), ".html") {
+    .Ok(v) => v,
+    .Err(_) => { return .Err(Error.template(a, "resources/views can't be read")) },
+  }
+  for (var i: usize = 0; i < files.len(); i++) {
+    var path = files.at(i).asStr()
+    var name = ByteBuf.new(a)
+    var rest = path[dir.len() + 1..path.len - 5]
+    for (var k: usize = 0; k < rest.len; k++) {
+      if let .Err(e) = name.push(rest[k] == '/' ? '.' : rest[k]) { return .Err(Error.fromAlloc(a, e)) }
+    }
+    match engine.addTemplateFile(name.asStr(), path) {
+      .Ok(_) => {},
+      .Err(e) => {
+        var msg = ByteBuf.new(a)
+        _ = msg.pushStr(path)
+        _ = msg.pushStr(": ")
+        _ = msg.pushStr(e.msg())
+        return .Err(Error.template(a, msg.asStr()))
+      },
+    }
+  }
+  return .Ok(true)
+}
+
+fn shared<T>(sync: SyncAllocRef, value: T) -> Result<Arc<T>, Error> {
+  return match Arc<T>.new(sync, value) {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(Error.oom(sync.asAllocRef())),
+  }
+}
+
+/// Starts the application with settings made by the caller, such as a test.
+/// A `:memory:` database starts empty, so its migrations run here.
+pub fn bootWith(sync: SyncAllocRef, app: &App, base: str, config: Config) -> Result<Application, Error> {
+  var a = sync.asAllocRef()
+  var cfg = config
+  if (cfg.appKeyRaw.len() == 0) {
+    return .Err(Error.internal(a, "APP_KEY is not set. Run key:generate to create one."))
+  }
+  var encrypter = try Encrypter.fromKeyStr(a, cfg.appKeyRaw.asStr())
+  var db = try shared<Database>(sync, try openDatabase(sync, &cfg, base))
+  if (db.get().isMemory()) {
+    var conn = try db.get().connection()
+    var guard = conn.get().lock()
+    _ = try migrate(a, guard.getMut(), app.migrations)
+  }
+
+  var engine = TemplateEngine.new(sync)
+  _ = try engine.setGlobals(cfg.appName.asStr(), cfg.appUrl.asStr())
+  _ = try loadViews(a, &engine, base)
+
+  var store = try shared<MemoryStore>(sync, MemoryStore.new(sync))
+  var repository = match CacheRepository.new(a, store.clone(), cfg.cachePrefix.asStr()) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  var limiter = try shared<RateLimiter>(sync, RateLimiter.new(store.clone()))
+  var sessions = try shared<SessionStore>(sync, SessionStore.new(sync))
+
+  var routes = try Routes.new(sync, limiter.clone(), db.clone(), sessions.clone())
+  match app.web {
+    .Some(f) => { _ = try routes.within("", "web", f) },
+    .None => {},
+  }
+  match app.api {
+    .Some(f) => { _ = try routes.within("/api", "api", f) },
+    .None => {},
+  }
+  var kernel = try routes.finish()
+  _ = try kernel.installDefaultGlobalMiddleware()
+  var proxies = replace(&mut cfg.trustedProxies, Vec<ByteBuf>.new(a))
+  kernel.proxies = TrustProxies.only(a, proxies)
+
+  var all: Services = {
+    .db = db,
+    .cacheStore = store,
+    .cache = try shared<CacheRepository>(sync, repository),
+    .rateLimiter = limiter,
+    .sessions = sessions,
+    .views = try shared<TemplateEngine>(sync, engine),
+    .router = kernel.router.clone(),
+  }
+  var container = Container.new(sync, try shared<Config>(sync, cfg), try shared<Encrypter>(sync, encrypter))
+  var alloc = a
+  var ptr = match createInit<Services>(&mut alloc, all) {
+    .Ok(p) => p,
+    .Err(_) => { return .Err(Error.oom(a)) },
+  }
+  match container.registerService(SERVICES_KEY, @cast<*void>(ptr), dropServices) {
+    .Ok(_) => {},
+    .Err(e) => {
+      dropServices(@cast<*void>(ptr), a)
+      return .Err(Error.fromAlloc(a, e))
+    },
+  }
+  match app.provide {
+    .Some(f) => { _ = try f(&mut container) },
+    .None => {},
+  }
+  return .Ok(Application.new(sync, try shared<Container>(sync, container), try shared(sync, kernel)))
+}
+
+/// Starts the application in the directory `base` with settings from its environment.
+pub fn boot(sync: SyncAllocRef, app: &App, base: str) -> Result<Application, Error> {
+  var cfg = try readConfig(sync.asAllocRef(), app, base)
+  return bootWith(sync, app, base, cfg)
+}

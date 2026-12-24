@@ -1,0 +1,705 @@
+// String helpers, safe owned-key StrMap<V>, FNV-1a 64-bit, float parsing, and validators.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.json.number { Number }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text.utf8 as utf8
+
+pub const FNV1A64_OFFSET: u64 = 0xcbf29ce484222325u64
+pub const FNV1A64_PRIME: u64 = 0x00000100000001b3u64
+
+pub owned struct StrPair {
+  pub key: ByteBuf,
+  pub val: ByteBuf,
+}
+
+impl StrPair {
+  pub fn new(a: AllocRef, k: str, v: str) -> Result<StrPair, AllocError> {
+    var kb = try ByteBuf.fromStr(a, k)
+    var vb = try ByteBuf.fromStr(a, v)
+    return .Ok(StrPair { .key = kb, .val = vb })
+  }
+
+  pub fn clone(self: &Self, a: AllocRef) -> Result<StrPair, AllocError> {
+    var kb = try self.key.clone(a)
+    var vb = try self.val.clone(a)
+    return .Ok(StrPair { .key = kb, .val = vb })
+  }
+}
+
+pub owned struct StrMapEntry<V> {
+  pub key: ByteBuf,
+  pub val: V,
+}
+
+unsafe impl<V: Send> Send for StrMapEntry<V> {}
+unsafe impl<V: Sync> Sync for StrMapEntry<V> {}
+
+// Safe owned-key map preserving insertion order.
+// `index` borrows the heap buffer inside each `entries[i].key: ByteBuf`, which
+// never moves when `entries` reallocates. Keys are never mutated in place, and
+// `index` entries are removed/cleared before their backing `ByteBuf` is dropped.
+pub owned struct StrMap<V> {
+  alloc: AllocRef,
+  entries: Vec<StrMapEntry<V>>,
+  index: HashMap<str, usize>,
+}
+
+unsafe impl<V: Send> Send for StrMap<V> {}
+unsafe impl<V: Sync> Sync for StrMap<V> {}
+
+impl<V> StrMap<V> {
+  pub fn new(a: AllocRef) -> Self {
+    return StrMap<V> {
+      .alloc = a,
+      .entries = Vec<StrMapEntry<V>>.new(a),
+      .index = HashMap<str, usize>.new(a),
+    }
+  }
+
+  pub fn withCapacity(a: AllocRef, cap: usize) -> Result<Self, AllocError> {
+    var entries = try Vec<StrMapEntry<V>>.withCapacity(a, cap)
+    var index = try HashMap<str, usize>.withCapacity(a, cap)
+    return .Ok(StrMap<V> {
+      .alloc = a,
+      .entries = entries,
+      .index = index,
+    })
+  }
+
+  pub fn len(self: &Self) -> usize {
+    return self.entries.len()
+  }
+
+  pub fn isEmpty(self: &Self) -> bool {
+    return self.entries.isEmpty()
+  }
+
+  pub fn contains(self: &Self, key: str) -> bool {
+    return self.index.contains(&key)
+  }
+
+  pub fn get(self: &Self, key: str) -> Option<&V> {
+    return match self.index.get(&key) {
+      .Some(idx) => match self.entries.get(*idx) {
+        .Some(e) => .Some(&e.val),
+        .None => .None,
+      },
+      .None => .None,
+    }
+  }
+
+  pub fn getMut(self: &mut Self, key: str) -> Option<&mut V> {
+    var idx = match self.index.get(&key) {
+      .Some(p) => *p,
+      .None => { return .None },
+    }
+    return match self.entries.getMut(idx) {
+      .Some(e) => .Some(&mut e.val),
+      .None => .None,
+    }
+  }
+
+  pub fn insert(self: &mut Self, key: str, val: V) -> Result<Option<V>, AllocError> {
+    var existingIdx: usize = self.entries.len()
+    match self.index.get(&key) {
+      .Some(idxPtr) => { existingIdx = *idxPtr },
+      .None => {},
+    }
+    if (existingIdx < self.entries.len()) {
+      var oldOpt: Option<V> = .None
+      var slot = &mut self.entries.asMutSlice()[existingIdx].val
+      unsafe {
+        Type.initVariant(&mut oldOpt, .Some)
+      }
+      static if (Type.sizeOf<V>() > 0) {
+        var moved: Option<V> = .Some(val)
+        unsafe {
+          _ = @memcpy(
+            @cast<*void>(&mut Type.payload(&mut oldOpt, .Some)),
+            @cast<*const void>(slot),
+            Type.sizeOf<V>()
+          )
+          _ = @memcpy(
+            @cast<*void>(slot),
+            @cast<*const void>(&Type.payload(&moved, .Some)),
+            Type.sizeOf<V>()
+          )
+          Type.initVariant(&mut moved, .None)
+        }
+      } else static if (Type.hasDrop<V>()) {
+        var moved: Option<V> = .Some(val)
+        unsafe {
+          Type.initVariant(&mut moved, .None)
+        }
+      }
+      return .Ok(oldOpt)
+    }
+    var keyBuf = try ByteBuf.fromStr(self.alloc, key)
+    var idx = self.entries.len()
+    try self.entries.push(StrMapEntry<V> { .key = keyBuf, .val = val })
+    var kSlice = self.entries.at(idx).key.asStr()
+    match self.index.insert(kSlice, idx) {
+      .Ok(_) => {},
+      .Err(e) => {
+        _ = self.entries.pop()
+        return .Err(e)
+      },
+    }
+    return .Ok(.None)
+  }
+
+  pub fn remove(self: &mut Self, key: str) -> Option<V> {
+    var idx = match self.index.remove(&key) {
+      .Some(i) => i,
+      .None => { return .None },
+    }
+    var removed = self.entries.remove(idx)
+    var i = idx
+    var n = self.entries.len()
+    while (i < n) {
+      var kSlice = self.entries.at(i).key.asStr()
+      match self.index.getMut(&kSlice) {
+        .Some(p) => { *p = i },
+        .None => {},
+      }
+      i += 1
+    }
+    return match removed {
+      .Some(e) => .Some(e.val),
+      .None => .None,
+    }
+  }
+
+  pub fn removeAt(self: &mut Self, idx: usize) -> Option<V> {
+    if (idx >= self.entries.len()) {
+      return .None
+    }
+    var kSlice = self.entries.at(idx).key.asStr()
+    _ = self.index.remove(&kSlice)
+    var removed = self.entries.remove(idx)
+    var i = idx
+    var n = self.entries.len()
+    while (i < n) {
+      var k2 = self.entries.at(i).key.asStr()
+      match self.index.getMut(&k2) {
+        .Some(p) => { *p = i },
+        .None => {},
+      }
+      i += 1
+    }
+    return match removed {
+      .Some(e) => .Some(e.val),
+      .None => .None,
+    }
+  }
+
+  // O(1) removal that does NOT preserve insertion order (ideal for cache sweeps).
+  pub fn swapRemoveAt(self: &mut Self, idx: usize) -> Option<V> {
+    if (idx >= self.entries.len()) {
+      return .None
+    }
+    var kSlice = self.entries.at(idx).key.asStr()
+    _ = self.index.remove(&kSlice)
+    var removed = self.entries.swapRemove(idx)
+    if (idx < self.entries.len()) {
+      var movedKey = self.entries.at(idx).key.asStr()
+      match self.index.getMut(&movedKey) {
+        .Some(p) => { *p = idx },
+        .None => {},
+      }
+    }
+    return match removed {
+      .Some(e) => .Some(e.val),
+      .None => .None,
+    }
+  }
+
+  pub fn clear(self: &mut Self) {
+    self.index.clear()
+    self.entries.clear()
+  }
+
+  pub fn keyAt(self: &Self, idx: usize) -> Option<str> {
+    return match self.entries.get(idx) {
+      .Some(e) => .Some(e.key.asStr()),
+      .None => .None,
+    }
+  }
+
+  pub fn valAt(self: &Self, idx: usize) -> Option<&V> {
+    return match self.entries.get(idx) {
+      .Some(e) => .Some(&e.val),
+      .None => .None,
+    }
+  }
+
+  pub fn valAtMut(self: &mut Self, idx: usize) -> Option<&mut V> {
+    return match self.entries.getMut(idx) {
+      .Some(e) => .Some(&mut e.val),
+      .None => .None,
+    }
+  }
+
+  pub fn entryAt(self: &Self, idx: usize) -> Option<&StrMapEntry<V>> {
+    return self.entries.get(idx)
+  }
+
+  pub fn entryAtMut(self: &mut Self, idx: usize) -> Option<&mut StrMapEntry<V>> {
+    return self.entries.getMut(idx)
+  }
+}
+
+pub fn fnv1a64Update(hash: u64, data: &[u8]) -> u64 {
+  var h = hash
+  for (var i: usize = 0; i < data.len; i++) {
+    h ^= @cast<u64>(data[i])
+    h *= FNV1A64_PRIME
+  }
+  return h
+}
+
+pub fn toAsciiLowerByte(c: u8) -> u8 {
+  if (c >= 'A' && c <= 'Z') {
+    return @cast<u8>(c + 32)
+  }
+  return c
+}
+
+pub fn toAsciiUpperByte(c: u8) -> u8 {
+  if (c >= 'a' && c <= 'z') {
+    return @cast<u8>(c - 32)
+  }
+  return c
+}
+
+pub fn asciiLowerInto(s: str, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  try out.reserve(s.len)
+  for (var i: usize = 0; i < s.len; i++) {
+    try out.push(toAsciiLowerByte(s[i]))
+  }
+  return .Ok(true)
+}
+
+pub fn asciiLower(a: AllocRef, s: str) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.withCapacity(a, s.len)
+  try asciiLowerInto(s, &mut out)
+  return .Ok(out)
+}
+
+pub fn asciiUpper(a: AllocRef, s: str) -> Result<ByteBuf, AllocError> {
+  var out = try ByteBuf.withCapacity(a, s.len)
+  for (var i: usize = 0; i < s.len; i++) {
+    try out.push(toAsciiUpperByte(s[i]))
+  }
+  return .Ok(out)
+}
+
+pub fn isUnicodeWs(cp: u32) -> bool {
+  if (cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D) {
+    return true
+  }
+  if (cp == 0x85 || cp == 0xA0 || cp == 0x1680) {
+    return true
+  }
+  if (cp >= 0x2000 && cp <= 0x200A) {
+    return true
+  }
+  if (cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) {
+    return true
+  }
+  return false
+}
+
+fn isTrimByte(b: u8) -> bool {
+  return b == 0 || b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0B || b == 0x0C
+}
+
+// Trims leading and trailing ASCII/Unicode whitespace and '\0' bytes.
+pub fn trimNullAndWs(s: str) -> str {
+  var start: usize = 0
+  while (start < s.len) {
+    var b = s[start]
+    if (b < 0x80) {
+      if (isTrimByte(b)) {
+        start += 1
+        continue
+      }
+      break
+    }
+    match utf8.decode(s, start) {
+      .Ok(sc) => {
+        if (isUnicodeWs(sc.cp)) {
+          start = sc.nextPos
+          continue
+        }
+        break
+      },
+      .Err(_) => { break },
+    }
+  }
+  var end: usize = s.len
+  while (end > start) {
+    var b = s[end - 1]
+    if (b < 0x80) {
+      if (isTrimByte(b)) {
+        end -= 1
+        continue
+      }
+      break
+    }
+    // Walk back at most 4 bytes to find the start of the trailing UTF-8 scalar.
+    var pos = end - 1
+    var steps: usize = 0
+    while (pos > start && steps < 3 && (s[pos] & 0xC0) == 0x80) {
+      pos -= 1
+      steps += 1
+    }
+    match utf8.decode(s, pos) {
+      .Ok(sc) => {
+        if (sc.nextPos == end && isUnicodeWs(sc.cp)) {
+          end = pos
+          continue
+        }
+        break
+      },
+      .Err(_) => { break },
+    }
+  }
+  return s[start..end]
+}
+
+fn isF64Finite(v: f64) -> bool {
+  var bits: u64 = 0
+  unsafe {
+    _ = @memcpy(@cast<*void>(&mut bits), @cast<*const void>(&v), Type.sizeOf<u64>())
+  }
+  return ((bits >> 52) & 0x7FFu64) != 0x7FFu64
+}
+
+pub fn parseF64Simple(input: str) -> Option<f64> {
+  var s = trimNullAndWs(input)
+  if (s.len == 0) {
+    return .None
+  }
+  // Strip optional leading '+' since std.json.number.Number rejects it.
+  var neg = false
+  if (s[0] == '+') {
+    s = s[1..]
+  } else if (s[0] == '-') {
+    neg = true
+  }
+  if (s.len == 0) {
+    return .None
+  }
+  // Try std.json.number.Number directly first (handles exact RFC 8259 numbers).
+  match Number.parse(s) {
+    .Ok(n) => {
+      var v = n.approximate()
+      if (!isF64Finite(v)) {
+        return .None
+      }
+      return .Some(v)
+    },
+    .Err(_) => {},
+  }
+  // Fallback for forms like ".5" or "00.5" or "1." that strict JSON rejects.
+  var i: usize = 0
+  if (neg) {
+    i = 1
+  }
+  var val: f64 = 0.0
+  var sawDigit = false
+  while (i < s.len && s[i] >= '0' && s[i] <= '9') {
+    sawDigit = true
+    val = val * 10.0 + @cast<f64>(s[i] - '0')
+    i += 1
+  }
+  if (i < s.len && s[i] == '.') {
+    i += 1
+    var scale: f64 = 0.1
+    while (i < s.len && s[i] >= '0' && s[i] <= '9') {
+      sawDigit = true
+      val = val + @cast<f64>(s[i] - '0') * scale
+      scale = scale * 0.1
+      i += 1
+    }
+  }
+  if (!sawDigit) {
+    return .None
+  }
+  if (i < s.len && (s[i] == 'e' || s[i] == 'E')) {
+    i += 1
+    var expNeg = false
+    if (i < s.len && (s[i] == '+' || s[i] == '-')) {
+      expNeg = s[i] == '-'
+      i += 1
+    }
+    var sawExp = false
+    var exp: i32 = 0
+    while (i < s.len && s[i] >= '0' && s[i] <= '9') {
+      sawExp = true
+      if (exp < 1000) {
+        exp = exp * 10 + @cast<i32>(s[i] - '0')
+      }
+      i += 1
+    }
+    if (!sawExp) {
+      return .None
+    }
+    var p: f64 = 1.0
+    var base: f64 = 10.0
+    var rem = exp
+    while (rem > 0) {
+      if ((rem & 1) != 0) {
+        p = p * base
+      }
+      base = base * base
+      rem = rem >> 1
+    }
+    if (expNeg) {
+      val = val / p
+    } else {
+      val = val * p
+    }
+  }
+  if (i != s.len || !isF64Finite(val)) {
+    return .None
+  }
+  if (neg) {
+    val = -val
+  }
+  return .Some(val)
+}
+
+pub fn isAlphaDash(s: str) -> bool {
+  if (s.len == 0) {
+    return false
+  }
+  for (var i: usize = 0; i < s.len; i++) {
+    var c = s[i]
+    var ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+    if (!ok) {
+      return false
+    }
+  }
+  return true
+}
+
+fn isEmailLocalChar(c: u8) -> bool {
+  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+    return true
+  }
+  return c == '.' || c == '_' || c == '+' || c == '-' || c == '!' || c == '#' ||
+    c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '/' ||
+    c == '=' || c == '?' || c == '^' || c == '`' || c == '{' || c == '|' ||
+    c == '}' || c == '~'
+}
+
+fn isHostLabelChar(c: u8) -> bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+pub fn isValidEmail(s: str) -> bool {
+  if (s.len < 5 || s.len > 320) {
+    return false
+  }
+  var atPos: usize = s.len
+  for (var i: usize = 0; i < s.len; i++) {
+    var c = s[i]
+    if (c <= 0x20 || c >= 0x7F) {
+      return false
+    }
+    if (c == '@') {
+      if (atPos != s.len) {
+        return false
+      }
+      atPos = i
+    }
+  }
+  if (atPos == 0 || atPos >= s.len - 1) {
+    return false
+  }
+  var local = s[..atPos]
+  var domain = s[atPos + 1..]
+  if (local.len > 64 || domain.len > 255) {
+    return false
+  }
+  if (local[0] == '.' || local[local.len - 1] == '.') {
+    return false
+  }
+  var prevDot = false
+  for (var i: usize = 0; i < local.len; i++) {
+    var c = local[i]
+    if (!isEmailLocalChar(c)) {
+      return false
+    }
+    if (c == '.') {
+      if (prevDot) {
+        return false
+      }
+      prevDot = true
+    } else {
+      prevDot = false
+    }
+  }
+  var hasDot = false
+  var labelLen: usize = 0
+  var lastChar: u8 = 0
+  for (var i: usize = 0; i < domain.len; i++) {
+    var c = domain[i]
+    if (c == '.') {
+      if (labelLen == 0 || lastChar == '-') {
+        return false
+      }
+      hasDot = true
+      labelLen = 0
+      lastChar = c
+      continue
+    }
+    if (labelLen == 0 && c == '-') {
+      return false
+    }
+    if (!isHostLabelChar(c)) {
+      return false
+    }
+    labelLen += 1
+    if (labelLen > 63) {
+      return false
+    }
+    lastChar = c
+  }
+  if (!hasDot || labelLen == 0 || lastChar == '-') {
+    return false
+  }
+  return true
+}
+
+pub fn isValidUrl(s: str) -> bool {
+  if (s.len == 0) {
+    return false
+  }
+  for (var i: usize = 0; i < s.len; i++) {
+    if (s[i] <= 0x20 || s[i] == 0x7F) {
+      return false
+    }
+  }
+  var rest: str = ""
+  if (s.len >= 7 &&
+    toAsciiLowerByte(s[0]) == 'h' && toAsciiLowerByte(s[1]) == 't' &&
+    toAsciiLowerByte(s[2]) == 't' && toAsciiLowerByte(s[3]) == 'p' &&
+    s[4] == ':' && s[5] == '/' && s[6] == '/') {
+    rest = s[7..]
+  } else if (s.len >= 8 &&
+    toAsciiLowerByte(s[0]) == 'h' && toAsciiLowerByte(s[1]) == 't' &&
+    toAsciiLowerByte(s[2]) == 't' && toAsciiLowerByte(s[3]) == 'p' &&
+    toAsciiLowerByte(s[4]) == 's' && s[5] == ':' && s[6] == '/' && s[7] == '/') {
+    rest = s[8..]
+  } else {
+    return false
+  }
+  // Extract authority up to '/', '?', or '#'.
+  var authEnd: usize = rest.len
+  for (var i: usize = 0; i < rest.len; i++) {
+    if (rest[i] == '/' || rest[i] == '?' || rest[i] == '#') {
+      authEnd = i
+      break
+    }
+  }
+  var auth = rest[..authEnd]
+  if (auth.len == 0) {
+    return false
+  }
+  // Strip optional userinfo@.
+  var hostPort = auth
+  for (var i: usize = 0; i < auth.len; i++) {
+    if (auth[i] == '@') {
+      hostPort = auth[i + 1..]
+    }
+  }
+  if (hostPort.len == 0) {
+    return false
+  }
+  var host = hostPort
+  if (hostPort[0] == '[') {
+    var closeIdx: usize = hostPort.len
+    for (var i: usize = 1; i < hostPort.len; i++) {
+      if (hostPort[i] == ']') {
+        closeIdx = i
+        break
+      }
+    }
+    if (closeIdx <= 1 || closeIdx >= hostPort.len) {
+      return false
+    }
+    if (closeIdx + 1 < hostPort.len) {
+      if (hostPort[closeIdx + 1] != ':') {
+        return false
+      }
+      var port = hostPort[closeIdx + 2..]
+      if (port.len == 0) {
+        return false
+      }
+      for (var i: usize = 0; i < port.len; i++) {
+        if (port[i] < '0' || port[i] > '9') {
+          return false
+        }
+      }
+    }
+    return true
+  }
+  var colonIdx: usize = hostPort.len
+  for (var i: usize = 0; i < hostPort.len; i++) {
+    if (hostPort[i] == ':') {
+      colonIdx = i
+      break
+    }
+  }
+  if (colonIdx < hostPort.len) {
+    host = hostPort[..colonIdx]
+    var port = hostPort[colonIdx + 1..]
+    if (port.len == 0 || port.len > 5) {
+      return false
+    }
+    var portVal: u32 = 0
+    for (var i: usize = 0; i < port.len; i++) {
+      if (port[i] < '0' || port[i] > '9') {
+        return false
+      }
+      portVal = portVal * 10 + @cast<u32>(port[i] - '0')
+    }
+    if (portVal > 65535) {
+      return false
+    }
+  }
+  if (host.len == 0 || host[0] == '.' || host[host.len - 1] == '.') {
+    return false
+  }
+  var labelLen: usize = 0
+  var lastChar: u8 = 0
+  for (var i: usize = 0; i < host.len; i++) {
+    var c = host[i]
+    if (c == '.') {
+      if (labelLen == 0 || lastChar == '-') {
+        return false
+      }
+      labelLen = 0
+      lastChar = c
+      continue
+    }
+    if (labelLen == 0 && c == '-') {
+      return false
+    }
+    if (!isHostLabelChar(c) && c != '_') {
+      return false
+    }
+    labelLen += 1
+    lastChar = c
+  }
+  if (labelLen == 0 || lastChar == '-') {
+    return false
+  }
+  return true
+}

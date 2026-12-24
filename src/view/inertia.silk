@@ -1,0 +1,365 @@
+// Inertia v2 protocol renderer (`view.inertia`).
+// Stays independent of `http` by returning `RenderedView`.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.schema.json { JsonBufWriter, bufWriteByte, bufWriteEscapedStr, bufWriteStr }
+import std.text as text
+import core.error { Error }
+import core.json { JDoc, JNONE }
+import view.template { TemplateEngine }
+import view.view { RenderedView }
+
+pub owned struct InertiaPage {
+  pub component: ByteBuf,
+  pub props: JDoc,
+  pub url: ByteBuf,
+  pub version: ByteBuf,
+  pub sharedProps: Vec<ByteBuf>,
+}
+
+pub struct InertiaRequest<'a> {
+  pub method: str,
+  pub origin: str,
+  pub isInertia: bool,
+  pub version: Option<str>,
+  pub partialComponent: Option<str>,
+  pub partialData: Option<str>,
+  pub partialExcept: Option<str>,
+}
+
+fn pushByte(a: AllocRef, out: &mut ByteBuf, b: u8) -> Result<bool, Error> {
+  return match out.push(b) {
+    .Ok(_) => .Ok(true),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+fn pushStr(a: AllocRef, out: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  return match out.pushStr(s) {
+    .Ok(_) => .Ok(true),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+fn hexLower(n: u8) -> u8 {
+  if (n < 10) {
+    return @cast<u8>('0' + n)
+  }
+  return @cast<u8>('a' + (n - 10))
+}
+
+/// Writes a JSON-quoted string, optionally escaping `<`, `>`, and `/` as `\u003c`, `\u003e`, and `\/`
+/// for safe embedding inside `<script data-page="app" type="application/json">...</script>`.
+pub fn writeInertiaJsonEscaped(
+  a: AllocRef,
+  s: str,
+  scriptSafe: bool,
+  out: &mut ByteBuf,
+) -> Result<bool, Error> {
+  if (!scriptSafe) {
+    var w = JsonBufWriter.new(out)
+    return match bufWriteEscapedStr(&mut w, s) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(Error.oom(a)),
+    }
+  }
+  try pushByte(a, out, '"')
+  var runStart: usize = 0
+  var i: usize = 0
+  while (i < s.len) {
+    var c = s[i]
+    if (c == '"' || c == '\\' || c < 0x20 || c == '<' || c == '>' || c == '/') {
+      if (i > runStart) {
+        try pushStr(a, out, s[runStart..i])
+      }
+      if (c == '"') {
+        try pushStr(a, out, "\\\"")
+      } else if (c == '\\') {
+        try pushStr(a, out, "\\\\")
+      } else if (c == 0x08) {
+        try pushStr(a, out, "\\b")
+      } else if (c == 0x0C) {
+        try pushStr(a, out, "\\f")
+      } else if (c == '\n') {
+        try pushStr(a, out, "\\n")
+      } else if (c == '\r') {
+        try pushStr(a, out, "\\r")
+      } else if (c == '\t') {
+        try pushStr(a, out, "\\t")
+      } else if (c == '<') {
+        try pushStr(a, out, "\\u003c")
+      } else if (c == '>') {
+        try pushStr(a, out, "\\u003e")
+      } else if (c == '/') {
+        try pushStr(a, out, "\\/")
+      } else {
+        try pushStr(a, out, "\\u00")
+        try pushByte(a, out, hexLower(@cast<u8>((c >> 4) & 0x0F)))
+        try pushByte(a, out, hexLower(@cast<u8>(c & 0x0F)))
+      }
+      runStart = i + 1
+    }
+    i = i + 1
+  }
+  if (i > runStart) {
+    try pushStr(a, out, s[runStart..i])
+  }
+  return pushByte(a, out, '"')
+}
+
+fn csvContains(csv: str, key: str) -> bool {
+  var pos: usize = 0
+  while (pos <= csv.len) {
+    var end = csv.len
+    match text.findByte(csv, ',', pos) {
+      .Some(idx) => { end = idx },
+      .None => {},
+    }
+    var item = text.trimAscii(csv[pos..end])
+    if (text.eq(item, key)) {
+      return true
+    }
+    if (end >= csv.len) {
+      break
+    }
+    pos = end + 1
+  }
+  return false
+}
+
+fn isAlwaysProp(key: str) -> bool {
+  return text.eq(key, "errors")
+}
+
+pub fn serializeInertiaPage(
+  a: AllocRef,
+  page: &InertiaPage,
+  req: &InertiaRequest,
+  scriptSafe: bool,
+) -> Result<ByteBuf, Error> {
+  var out = match ByteBuf.withCapacity(a, 256) {
+    .Ok(b) => b,
+    .Err(e) => { return .Err(Error.fromAlloc(a, e)) },
+  }
+  var isPartial = false
+  if (req.isInertia) {
+    match req.partialComponent {
+      .Some(pc) => {
+        if (text.eq(pc, page.component.asStr())) {
+          isPartial = true
+        }
+      },
+      .None => {},
+    }
+  }
+
+  try pushStr(a, &mut out, "{\"component\":")
+  try writeInertiaJsonEscaped(a, page.component.asStr(), scriptSafe, &mut out)
+  try pushStr(a, &mut out, ",\"props\":{")
+
+  var root = page.props.rootId()
+  match page.props.node(root) {
+    .Some(rootNode) => {
+      if (rootNode.kind == .Object) {
+        var cur = rootNode.first
+        var first = true
+        while (cur != JNONE) {
+          var key = page.props.nodeKey(cur)
+          var nextId = match page.props.node(cur) {
+            .Some(cn) => cn.next,
+            .None => JNONE,
+          }
+          var include = true
+          if (isPartial && !isAlwaysProp(key)) {
+            match req.partialData {
+              .Some(pd) => {
+                if (text.trimAscii(pd).len > 0) {
+                  include = csvContains(pd, key)
+                }
+              },
+              .None => {},
+            }
+            if (include) {
+              match req.partialExcept {
+                .Some(pe) => {
+                  if (text.trimAscii(pe).len > 0 && csvContains(pe, key)) {
+                    include = false
+                  }
+                },
+                .None => {},
+              }
+            }
+          }
+          if (include) {
+            if (!first) { try pushByte(a, &mut out, ',') }
+            first = false
+            try writeInertiaJsonEscaped(a, key, scriptSafe, &mut out)
+            try pushByte(a, &mut out, ':')
+            var w = JsonBufWriter.new(&mut out)
+            if (scriptSafe) {
+              try page.props.writeToInertia(cur, &mut w)
+            } else {
+              try page.props.writeTo(cur, &mut w)
+            }
+          }
+          cur = nextId
+        }
+      }
+    },
+    .None => {},
+  }
+
+  try pushStr(a, &mut out, "},\"url\":")
+  try writeInertiaJsonEscaped(a, page.url.asStr(), scriptSafe, &mut out)
+  try pushStr(a, &mut out, ",\"version\":")
+  try writeInertiaJsonEscaped(a, page.version.asStr(), scriptSafe, &mut out)
+  try pushStr(a, &mut out, ",\"sharedProps\":[")
+  var sIdx: usize = 0
+  while (sIdx < page.sharedProps.len()) {
+    if (sIdx > 0) { try pushByte(a, &mut out, ',') }
+    try writeInertiaJsonEscaped(a, page.sharedProps.at(sIdx).asStr(), scriptSafe, &mut out)
+    sIdx = sIdx + 1
+  }
+  try pushStr(a, &mut out, "]}")
+  return .Ok(out)
+}
+
+pub fn buildInertiaHead(a: AllocRef, page: &InertiaPage) -> Result<ByteBuf, Error> {
+  var out = ByteBuf.new(a)
+  var root = page.props.rootId()
+  if (root == JNONE || page.props.kindOf(root) != .Object) {
+    return .Ok(out)
+  }
+  var headId = page.props.get(root, "head")
+  match page.props.node(headId) {
+    .Some(headNode) => {
+      if (headNode.kind != .Array) {
+        return .Ok(out)
+      }
+      var cur = headNode.first
+      while (cur != JNONE) {
+        match page.props.node(cur) {
+          .Some(el) => {
+            if (el.kind == .Str) {
+              if (out.len() > 0) {
+                try pushByte(a, &mut out, '\n')
+              }
+              try pushStr(a, &mut out, page.props.nodeStr(cur))
+            }
+            cur = el.next
+          },
+          .None => { break },
+        }
+      }
+    },
+    .None => {},
+  }
+  return .Ok(out)
+}
+
+pub fn writeInertiaScriptBody(a: AllocRef, pageJson: str, out: &mut ByteBuf) -> Result<bool, Error> {
+  try pushStr(a, out, "<script data-page=\"app\" type=\"application/json\">")
+  try pushStr(a, out, pageJson)
+  return pushStr(a, out, "</script><div id=\"app\"></div>")
+}
+
+fn buildLocationUrl(a: AllocRef, origin: str, url: str) -> Result<ByteBuf, Error> {
+  var out = ByteBuf.new(a)
+  if (text.startsWith(url, "http://") || text.startsWith(url, "https://")) {
+    try pushStr(a, &mut out, url)
+    return .Ok(out)
+  }
+  var base = origin
+  while (base.len > 0 && base[base.len - 1] == '/') {
+    base = base[..base.len - 1]
+  }
+  try pushStr(a, &mut out, base)
+  if (url.len == 0 || url[0] != '/') {
+    try pushByte(a, &mut out, '/')
+  }
+  try pushStr(a, &mut out, url)
+  return .Ok(out)
+}
+
+fn jErr(a: AllocRef, res: Result<u32, AllocError>) -> Result<u32, Error> {
+  return match res {
+    .Ok(id) => .Ok(id),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+fn jBoolErr(a: AllocRef, res: Result<bool, AllocError>) -> Result<bool, Error> {
+  return match res {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+pub fn renderInertia(
+  a: AllocRef,
+  req: &InertiaRequest,
+  engine: &TemplateEngine,
+  page: &InertiaPage,
+  rootView: str,
+  status: u16,
+) -> Result<RenderedView, Error> {
+  // 1. Version conflict check (Inertia v2): GET + X-Inertia: true + mismatched X-Inertia-Version -> 409.
+  if (req.isInertia && text.eqIgnoreAsciiCase(req.method, "GET")) {
+    var mismatched = match req.version {
+      .Some(v) => !text.eq(v, page.version.asStr()),
+      .None => false,
+    }
+    if (mismatched) {
+      var loc = try buildLocationUrl(a, req.origin, page.url.asStr())
+      var rv = try RenderedView.empty(a, 409)
+      try rv.setHeader(a, "Vary", "X-Inertia")
+      try rv.setHeader(a, "X-Inertia-Location", loc.asStr())
+      try rv.setHeader(a, "X-Inertia-Version", page.version.asStr())
+      return .Ok(rv)
+    }
+  }
+
+  // 2. XHR Inertia JSON response.
+  if (req.isInertia) {
+    var body = try serializeInertiaPage(a, page, req, false)
+    var rv = try RenderedView.json(a, status, body)
+    try rv.setHeader(a, "X-Inertia", "true")
+    try rv.setHeader(a, "Vary", "X-Inertia")
+    return .Ok(rv)
+  }
+
+  // 3. Initial full HTML response via MiniJinja root view.
+  var pageJson = try serializeInertiaPage(a, page, req, true)
+  var bodyMarkup = ByteBuf.new(a)
+  try writeInertiaScriptBody(a, pageJson.asStr(), &mut bodyMarkup)
+  var headMarkup = try buildInertiaHead(a, page)
+
+  var viewCtx = JDoc.new(a)
+  var rootObj = try jErr(a, viewCtx.object())
+  var pageObj = try jErr(a, viewCtx.object())
+  var compNode = try jErr(a, viewCtx.strVal(page.component.asStr()))
+  var urlNode = try jErr(a, viewCtx.strVal(page.url.asStr()))
+  var verNode = try jErr(a, viewCtx.strVal(page.version.asStr()))
+  try jBoolErr(a, viewCtx.objSet(pageObj, "component", compNode))
+  try jBoolErr(a, viewCtx.objSet(pageObj, "url", urlNode))
+  try jBoolErr(a, viewCtx.objSet(pageObj, "version", verNode))
+  var propsRoot = page.props.rootId()
+  if (propsRoot != JNONE) {
+    var clonedProps = try jErr(a, viewCtx.copyNodeFrom(&page.props, propsRoot))
+    try jBoolErr(a, viewCtx.objSet(pageObj, "props", clonedProps))
+  }
+  try jBoolErr(a, viewCtx.objSet(rootObj, "page", pageObj))
+  var inertiaNode = try jErr(a, viewCtx.strVal(bodyMarkup.asStr()))
+  var headNode = try jErr(a, viewCtx.strVal(headMarkup.asStr()))
+  try jBoolErr(a, viewCtx.objSet(rootObj, "inertia", inertiaNode))
+  try jBoolErr(a, viewCtx.objSet(rootObj, "inertia_head", headNode))
+  viewCtx.setRoot(rootObj)
+
+  var safeKeys: [2]str = { "inertia", "inertia_head" }
+  var htmlBuf = try engine.renderWithOptions(a, rootView, &viewCtx, safeKeys[..], "")
+  var rv = try RenderedView.html(a, status, htmlBuf)
+  try rv.setHeader(a, "Vary", "X-Inertia")
+  return .Ok(rv)
+}

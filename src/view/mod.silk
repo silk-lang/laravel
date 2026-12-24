@@ -1,0 +1,21 @@
+// Templates, views and Inertia pages.
+pub import view.template {
+  AST_NONE,
+  CompiledTemplate,
+  TemplateEngine,
+}
+pub import view.view {
+  RenderedView,
+  renderView,
+  htmlResponse,
+  htmlResponseWithOptions,
+}
+pub import view.inertia {
+  InertiaPage,
+  InertiaRequest,
+  writeInertiaJsonEscaped,
+  serializeInertiaPage,
+  buildInertiaHead,
+  writeInertiaScriptBody,
+  renderInertia,
+}

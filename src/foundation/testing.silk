@@ -1,0 +1,123 @@
+// Sends requests to an application without a network, for tests.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.ops { replace }
+import std.text
+import core.error { Error }
+import core.str { StrMap, StrPair }
+import http { Application, Request, Response }
+
+/// Keeps cookies between requests like a browser and sends the CSRF token with them.
+pub owned struct TestClient<'a> {
+  _alloc: AllocRef,
+  _app: &'a Application,
+  _cookies: StrMap<ByteBuf>,
+  _headers: Vec<StrPair>,
+  /// Unix seconds that requests run at. Move it to test expiry.
+  pub now: u64,
+}
+
+fn hexDigit(c: u8) -> Option<u8> {
+  if (c >= '0' && c <= '9') return .Some(c - '0')
+  if (c >= 'a' && c <= 'f') return .Some(c - 'a' + 10)
+  if (c >= 'A' && c <= 'F') return .Some(c - 'A' + 10)
+  return .None
+}
+
+fn decodeInto(out: &mut ByteBuf, s: str) {
+  for (var i: usize = 0; i < s.len; i++) {
+    if (s[i] == '%' && i + 2 < s.len) {
+      if let .Some(high) = hexDigit(s[i + 1]) {
+        if let .Some(low) = hexDigit(s[i + 2]) {
+          _ = out.push(@cast<u8>((high << 4) | low))
+          i += 2
+          continue
+        }
+      }
+    }
+    _ = out.push(s[i])
+  }
+}
+
+impl<'a> TestClient<'a> {
+  pub fn new(a: AllocRef, app: &'a Application) -> TestClient<'a> {
+    return TestClient {
+      ._alloc = a,
+      ._app = app,
+      ._cookies = StrMap<ByteBuf>.new(a),
+      ._headers = Vec<StrPair>.new(a),
+      .now = 1735689600,
+    }
+  }
+
+  /// Adds a header to the next request only.
+  pub fn header(self: &mut Self, name: str, value: str) -> Result<bool, Error> {
+    var a = self._alloc
+    var pair = match StrPair.new(a, name, value) { .Ok(p) => p, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    if let .Err(e) = self._headers.push(pair) { return .Err(Error.fromAlloc(a, e)) }
+    return .Ok(true)
+  }
+
+  pub fn cookie(self: &Self, name: str) -> Option<str> {
+    return match self._cookies.get(name) { .Some(v) => .Some(v.asStr()), .None => .None }
+  }
+
+  pub fn setCookie(self: &mut Self, name: str, value: str) -> Result<bool, Error> {
+    var a = self._alloc
+    var copy = match ByteBuf.fromStr(a, value) { .Ok(b) => b, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    if let .Err(e) = self._cookies.insert(name, copy) { return .Err(Error.fromAlloc(a, e)) }
+    return .Ok(true)
+  }
+
+  /// Forgets every cookie, like a new visitor.
+  pub fn clearCookies(self: &mut Self) { self._cookies.clear() }
+
+  pub fn send(self: &mut Self, method: str, uri: str, body: str) -> Result<Response, Error> {
+    var a = self._alloc
+    var jar = ByteBuf.new(a)
+    var token = ByteBuf.new(a)
+    for (var i: usize = 0; i < self._cookies.len(); i++) {
+      if let .Some(entry) = self._cookies.entryAt(i) {
+        if (jar.len() > 0) { _ = jar.pushStr("; ") }
+        _ = jar.pushStr(entry.key.asStr())
+        _ = jar.push('=')
+        _ = jar.pushStr(entry.val.asStr())
+        if (text.eq(entry.key.asStr(), "XSRF-TOKEN")) { decodeInto(&mut token, entry.val.asStr()) }
+      }
+    }
+    _ = try self.header("host", "127.0.0.1:8000")
+    if (jar.len() > 0) { _ = try self.header("cookie", jar.asStr()) }
+    if (token.len() > 0) { _ = try self.header("x-xsrf-token", token.asStr()) }
+
+    var headers = replace(&mut self._headers, Vec<StrPair>.new(a))
+    var content = match ByteBuf.fromStr(a, body) { .Ok(b) => b, .Err(e) => { return .Err(Error.fromAlloc(a, e)) } }
+    var req = try Request.new(a, method, uri, headers, content)
+    var res = self._app.dispatchWithTime(a, &mut req, self.now)
+    for (var i: usize = 0; i < res.headers.len(); i++) {
+      var h = res.headers.at(i)
+      if (!text.eqIgnoreAsciiCase(h.key.asStr(), "set-cookie")) continue
+      var line = h.val.asStr()
+      var end = match text.findByte(line, ';', 0) { .Some(p) => p, .None => line.len }
+      if let .Some(eq) = text.findByte(line, '=', 0) {
+        if (eq < end) { _ = try self.setCookie(line[..eq], line[eq + 1..end]) }
+      }
+    }
+    return .Ok(res)
+  }
+
+  pub fn get(self: &mut Self, uri: str) -> Result<Response, Error> { return self.send("GET", uri, "") }
+
+  /// Sends a JSON body and asks for a JSON answer.
+  pub fn json(self: &mut Self, method: str, uri: str, body: str) -> Result<Response, Error> {
+    _ = try self.header("content-type", "application/json")
+    _ = try self.header("accept", "application/json")
+    return self.send(method, uri, body)
+  }
+
+  /// Posts an HTML form: `name=Ada&body=Hello`.
+  pub fn form(self: &mut Self, uri: str, body: str) -> Result<Response, Error> {
+    _ = try self.header("content-type", "application/x-www-form-urlencoded")
+    return self.send("POST", uri, body)
+  }
+}

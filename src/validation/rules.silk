@@ -1,0 +1,378 @@
+// Generic Laravel-style validation rule definitions and pipe-delimited parser.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.text { eq, findByte, trimAscii, parseI64 }
+import core.error { AppError, Error }
+
+pub enum RuleKind : u8 {
+  Required,
+  String,
+  Integer,
+  Numeric,
+  Boolean,
+  Array,
+  Email,
+  Url,
+  AlphaDash,
+  Min,
+  Max,
+  Between,
+  In,
+  Nullable,
+  Sometimes,
+}
+
+pub owned struct Rule {
+  pub kind: RuleKind,
+  pub numA: i64,
+  pub numB: i64,
+  pub hasNum: bool,
+  pub values: Vec<ByteBuf>,
+}
+
+fn badRuleError(a: AllocRef, msg: str) -> Error {
+  return Error.fromKind(a, AppError.BadRequest, msg)
+}
+
+fn oomError(a: AllocRef) -> Error {
+  return Error.fromKind(a, AppError.OutOfMemory, "out of memory")
+}
+
+fn mapAlloc(a: AllocRef, r: Result<bool, AllocError>) -> Result<bool, Error> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(oomError(a)),
+  }
+}
+
+fn pushByteBufStr(a: AllocRef, out: &mut Vec<ByteBuf>, s: str) -> Result<bool, Error> {
+  var buf = match ByteBuf.fromStr(a, s) {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(oomError(a)) },
+  }
+  return mapAlloc(a, out.push(buf))
+}
+
+fn pushRule(a: AllocRef, out: &mut Vec<Rule>, rule: Rule) -> Result<bool, Error> {
+  return mapAlloc(a, out.push(rule))
+}
+
+fn splitCommaInto(a: AllocRef, raw: str, out: &mut Vec<ByteBuf>) -> Result<bool, Error> {
+  if (raw.len == 0) {
+    return .Ok(true)
+  }
+  var start: usize = 0
+  while (start <= raw.len) {
+    match findByte(raw, ',', start) {
+      .Some(pos) => {
+        try pushByteBufStr(a, out, raw[start..pos])
+        start = pos + 1
+      },
+      .None => {
+        try pushByteBufStr(a, out, raw[start..raw.len])
+        break
+      },
+    }
+  }
+  return .Ok(true)
+}
+
+fn isDecimalLiteral(s: str) -> bool {
+  var t = trimAscii(s)
+  if (t.len == 0) {
+    return false
+  }
+  var i: usize = 0
+  if (t[0] == '+' || t[0] == '-') {
+    i = 1
+  }
+  if (i >= t.len) {
+    return false
+  }
+  var digits: usize = 0
+  var seenDot = false
+  while (i < t.len) {
+    var c = t[i]
+    if (c >= '0' && c <= '9') {
+      digits = digits + 1
+      i = i + 1
+    } else if (c == '.' && !seenDot) {
+      seenDot = true
+      i = i + 1
+    } else if (c == 'e' || c == 'E') {
+      if (digits == 0) {
+        return false
+      }
+      i = i + 1
+      if (i < t.len && (t[i] == '+' || t[i] == '-')) {
+        i = i + 1
+      }
+      var expDigits: usize = 0
+      while (i < t.len && t[i] >= '0' && t[i] <= '9') {
+        expDigits = expDigits + 1
+        i = i + 1
+      }
+      return expDigits > 0 && i == t.len
+    } else {
+      return false
+    }
+  }
+  return digits > 0
+}
+
+impl Rule {
+  pub fn simple(a: AllocRef, kind: RuleKind) -> Rule {
+    return Rule {
+      .kind = kind,
+      .numA = 0,
+      .numB = 0,
+      .hasNum = false,
+      .values = Vec<ByteBuf>.new(a),
+    }
+  }
+
+  pub fn withNum(a: AllocRef, kind: RuleKind, n: i64) -> Rule {
+    return Rule {
+      .kind = kind,
+      .numA = n,
+      .numB = 0,
+      .hasNum = true,
+      .values = Vec<ByteBuf>.new(a),
+    }
+  }
+
+  pub fn withRange(a: AllocRef, kind: RuleKind, lo: i64, hi: i64) -> Rule {
+    return Rule {
+      .kind = kind,
+      .numA = lo,
+      .numB = hi,
+      .hasNum = true,
+      .values = Vec<ByteBuf>.new(a),
+    }
+  }
+
+  pub fn withValues(kind: RuleKind, vals: Vec<ByteBuf>) -> Rule {
+    return Rule {
+      .kind = kind,
+      .numA = 0,
+      .numB = 0,
+      .hasNum = false,
+      .values = vals,
+    }
+  }
+
+  pub fn isImplicit(self: &Self) -> bool {
+    return match self.kind {
+      .Required => true,
+      _ => false,
+    }
+  }
+
+  pub fn stopsOnFailure(self: &Self) -> bool {
+    return match self.kind {
+      .Required => true,
+      _ => false,
+    }
+  }
+}
+
+fn parseSingleBound(a: AllocRef, kind: RuleKind, argOpt: Option<str>, ruleName: str) -> Result<Rule, Error> {
+  var arg = match argOpt {
+    .Some(s) => trimAscii(s),
+    .None => {
+      var msg = match ByteBuf.fromStr(a, "validation rule requires an argument: ") {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(oomError(a)) },
+      }
+      try mapAlloc(a, msg.pushStr(ruleName))
+      return .Err(badRuleError(a, msg.asStr()))
+    },
+  }
+  if (arg.len == 0) {
+    var msg = match ByteBuf.fromStr(a, "validation rule requires a numeric argument: ") {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(oomError(a)) },
+    }
+    try mapAlloc(a, msg.pushStr(ruleName))
+    return .Err(badRuleError(a, msg.asStr()))
+  }
+  match parseI64(arg) {
+    .Some(n) => { return .Ok(Rule.withNum(a, kind, n)) },
+    .None => {
+      if (isDecimalLiteral(arg)) {
+        var vals = Vec<ByteBuf>.new(a)
+        try pushByteBufStr(a, &mut vals, arg)
+        return .Ok(Rule.withValues(kind, vals))
+      }
+      var msg = match ByteBuf.fromStr(a, "invalid numeric argument for validation rule: ") {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(oomError(a)) },
+      }
+      try mapAlloc(a, msg.pushStr(ruleName))
+      return .Err(badRuleError(a, msg.asStr()))
+    },
+  }
+}
+
+fn parseBetween(a: AllocRef, argOpt: Option<str>) -> Result<Rule, Error> {
+  var arg = match argOpt {
+    .Some(s) => trimAscii(s),
+    .None => { return .Err(badRuleError(a, "validation rule between requires min,max")) },
+  }
+  var commaPos = match findByte(arg, ',', 0) {
+    .Some(p) => p,
+    .None => { return .Err(badRuleError(a, "validation rule between requires min,max")) },
+  }
+  var loStr = trimAscii(arg[0..commaPos])
+  var hiStr = trimAscii(arg[(commaPos + 1)..arg.len])
+  if (loStr.len == 0 || hiStr.len == 0) {
+    return .Err(badRuleError(a, "validation rule between requires min,max"))
+  }
+  match findByte(hiStr, ',', 0) {
+    .Some(_) => { return .Err(badRuleError(a, "validation rule between expects exactly two bounds")) },
+    .None => {},
+  }
+  var loOpt = parseI64(loStr)
+  var hiOpt = parseI64(hiStr)
+  match loOpt {
+    .Some(lo) => {
+      match hiOpt {
+        .Some(hi) => { return .Ok(Rule.withRange(a, RuleKind.Between, lo, hi)) },
+        .None => {},
+      }
+    },
+    .None => {},
+  }
+  if (isDecimalLiteral(loStr) && isDecimalLiteral(hiStr)) {
+    var vals = Vec<ByteBuf>.new(a)
+    try pushByteBufStr(a, &mut vals, loStr)
+    try pushByteBufStr(a, &mut vals, hiStr)
+    return .Ok(Rule.withValues(RuleKind.Between, vals))
+  }
+  return .Err(badRuleError(a, "validation rule between bounds must be numeric"))
+}
+
+fn parseOneRule(a: AllocRef, token: str) -> Result<Rule, Error> {
+  var name = token
+  var argOpt: Option<str> = .None
+  match findByte(token, ':', 0) {
+    .Some(colon) => {
+      name = trimAscii(token[0..colon])
+      argOpt = .Some(token[(colon + 1)..token.len])
+    },
+    .None => {},
+  }
+
+  if (eq(name, "required")) {
+    return .Ok(Rule.simple(a, RuleKind.Required))
+  } else if (eq(name, "string")) {
+    return .Ok(Rule.simple(a, RuleKind.String))
+  } else if (eq(name, "integer") || eq(name, "int")) {
+    return .Ok(Rule.simple(a, RuleKind.Integer))
+  } else if (eq(name, "numeric")) {
+    return .Ok(Rule.simple(a, RuleKind.Numeric))
+  } else if (eq(name, "boolean") || eq(name, "bool")) {
+    return .Ok(Rule.simple(a, RuleKind.Boolean))
+  } else if (eq(name, "array")) {
+    return .Ok(Rule.simple(a, RuleKind.Array))
+  } else if (eq(name, "email")) {
+    return .Ok(Rule.simple(a, RuleKind.Email))
+  } else if (eq(name, "url")) {
+    var schemes = Vec<ByteBuf>.new(a)
+    match argOpt {
+      .Some(raw) => {
+        var trimmed = trimAscii(raw)
+        if (trimmed.len > 0) {
+          var start: usize = 0
+          while (start <= trimmed.len) {
+            match findByte(trimmed, ',', start) {
+              .Some(pos) => {
+                var sch = trimAscii(trimmed[start..pos])
+                if (sch.len > 0) {
+                  try pushByteBufStr(a, &mut schemes, sch)
+                }
+                start = pos + 1
+              },
+              .None => {
+                var sch = trimAscii(trimmed[start..trimmed.len])
+                if (sch.len > 0) {
+                  try pushByteBufStr(a, &mut schemes, sch)
+                }
+                break
+              },
+            }
+          }
+        }
+      },
+      .None => {},
+    }
+    return .Ok(Rule.withValues(RuleKind.Url, schemes))
+  } else if (eq(name, "alpha_dash")) {
+    return .Ok(Rule.simple(a, RuleKind.AlphaDash))
+  } else if (eq(name, "min")) {
+    return parseSingleBound(a, RuleKind.Min, argOpt, "min")
+  } else if (eq(name, "max")) {
+    return parseSingleBound(a, RuleKind.Max, argOpt, "max")
+  } else if (eq(name, "between")) {
+    return parseBetween(a, argOpt)
+  } else if (eq(name, "in")) {
+    var vals = Vec<ByteBuf>.new(a)
+    match argOpt {
+      .Some(raw) => {
+        try splitCommaInto(a, raw, &mut vals)
+      },
+      .None => {
+        return .Err(badRuleError(a, "validation rule in requires at least one value"))
+      },
+    }
+    if (vals.len() == 0) {
+      return .Err(badRuleError(a, "validation rule in requires at least one value"))
+    }
+    return .Ok(Rule.withValues(RuleKind.In, vals))
+  } else if (eq(name, "nullable")) {
+    return .Ok(Rule.simple(a, RuleKind.Nullable))
+  } else if (eq(name, "sometimes")) {
+    return .Ok(Rule.simple(a, RuleKind.Sometimes))
+  }
+
+  var msg = match ByteBuf.fromStr(a, "unknown validation rule: ") {
+    .Ok(b) => b,
+    .Err(_) => { return .Err(oomError(a)) },
+  }
+  try mapAlloc(a, msg.pushStr(name))
+  return .Err(badRuleError(a, msg.asStr()))
+}
+
+/// Parses a pipe-delimited validation rule specification such as
+/// `"required|string|min:3|max:120"` or `"nullable|string|url:http,https"`.
+pub fn parseRuleList(a: AllocRef, spec: str) -> Result<Vec<Rule>, Error> {
+  var rules = Vec<Rule>.new(a)
+  if (spec.len == 0) {
+    return .Ok(rules)
+  }
+  var start: usize = 0
+  while (start <= spec.len) {
+    var part: str = ""
+    var done = false
+    match findByte(spec, '|', start) {
+      .Some(pos) => {
+        part = trimAscii(spec[start..pos])
+        start = pos + 1
+      },
+      .None => {
+        part = trimAscii(spec[start..spec.len])
+        done = true
+      },
+    }
+    if (part.len > 0) {
+      var rule = try parseOneRule(a, part)
+      try pushRule(a, &mut rules, rule)
+    }
+    if (done) {
+      break
+    }
+  }
+  return .Ok(rules)
+}

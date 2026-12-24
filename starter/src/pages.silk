@@ -1,0 +1,125 @@
+// HTML pages.
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import laravel {
+  Checked, Context, Error, Field, Json, QueryBuilder, Request, Response, Routes, StrPair,
+  check, connection, route, rowToJDoc, rowsToJDoc, sessionFlash, sessionGetOwned, timestamp, viewIn,
+}
+import articles
+
+const LAYOUT: str = "layouts.main"
+
+const COMMENT: [2]Field = {
+  { .name = "author", .rules = "required|string|max:60" },
+  { .name = "body", .rules = "required|string|max:2000" },
+}
+
+fn home(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var data = Json.object(a)
+  data.string("title", "Latest articles")
+  {
+    var db = try connection(ctx)
+    var guard = db.get().lock()
+    var q = try articles.list(a)
+    q.limit(20)
+    var rows = try q.get(a, guard.getMut())
+    var list = try rowsToJDoc(a, rows.asSlice())
+    data.value("articles", &list)
+  }
+  return viewIn(req, ctx, LAYOUT, "home", data)
+}
+
+/// The article page, with the state of the comment form when a comment was refused.
+fn articlePage(req: &mut Request, ctx: &Context, slug: str, refused: Option<Checked>) -> Result<Response, Error> {
+  var a = req.alloc
+  var data = Json.object(a)
+  {
+    var db = try connection(ctx)
+    var guard = db.get().lock()
+    var row = try articles.bySlug(a, guard.getMut(), slug)
+    var id = match row.getI64("id") { .Some(v) => v, .None => 0 }
+    var article = try rowToJDoc(a, &row)
+    data.string("title", match row.getStr("title") { .Some(t) => t, .None => "" })
+    data.value("article", &article)
+    var rows = try articles.comments(a, guard.getMut(), id)
+    var list = try rowsToJDoc(a, rows.asSlice())
+    data.value("comments", &list)
+  }
+  var status = try sessionGetOwned(a, req, "status")
+  data.optional("status", match &status { .Some(s) => .Some(s.asStr()), .None => .None })
+
+  var code: u16 = 200
+  if let .Some(form) = refused {
+    code = 422
+    var messages = try form.messages(a)
+    data.value("errors", &messages)
+    var input = try req.loadInput()
+    data.value("old", input)
+  } else {
+    data.beginObject("errors")
+    data.end()
+    data.beginObject("old")
+    data.end()
+  }
+  var res = try viewIn(req, ctx, LAYOUT, "articles.show", data)
+  res.status = code
+  return .Ok(res)
+}
+
+fn copy(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) {
+    .Ok(b) => .Ok(b),
+    .Err(e) => .Err(Error.fromAlloc(a, e)),
+  }
+}
+
+fn slugOf(req: &Request) -> Result<ByteBuf, Error> {
+  return copy(req.alloc, match req.param("slug") { .Some(s) => s, .None => "" })
+}
+
+fn show(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var slug = try slugOf(req)
+  return articlePage(req, ctx, slug.asStr(), .None)
+}
+
+fn comment(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var a = req.alloc
+  var slug = try slugOf(req)
+  var form = try check(req, COMMENT[..])
+  if (form.failed()) return articlePage(req, ctx, slug.asStr(), .Some(form))
+  {
+    var db = try connection(ctx)
+    var guard = db.get().lock()
+    var article = try articles.bySlug(a, guard.getMut(), slug.asStr())
+    var now = try timestamp(a, ctx.nowSecs)
+    var row = try QueryBuilder.table(a, "comments")
+    _ = try row.setI64("article_id", match article.getI64("id") { .Some(v) => v, .None => 0 })
+    _ = try row.setStr("author", form.string("author"))
+    _ = try row.setStr("body", form.string("body"))
+    _ = try row.setStr("created_at", now.asStr())
+    _ = try row.setStr("updated_at", now.asStr())
+    _ = try row.insert(a, guard.getMut())
+  }
+  _ = try sessionFlash(req, "status", "Thanks, your comment is up.")
+  // A reload of the page after a redirect doesn't send the form again.
+  var params: [1]StrPair = { { .key = try copy(a, "slug"), .val = slug } }
+  var back = try route(req, ctx, "articles.show", params[..])
+  return Response.redirect(a, 303, back.asStr())
+}
+
+fn missing(req: &mut Request, ctx: &Context) -> Result<Response, Error> {
+  var data = Json.object(req.alloc)
+  data.string("title", "Page not found")
+  var res = try viewIn(req, ctx, LAYOUT, "missing", data)
+  res.status = 404
+  return .Ok(res)
+}
+
+pub fn routes(r: &mut Routes) -> Result<bool, Error> {
+  _ = try r.get("/", "home", home)
+  _ = try r.get("/articles/{slug}", "articles.show", show)
+  _ = try r.with("throttle:10,1").post("/articles/{slug}/comments", "articles.comment", comment)
+  r.fallback(missing)
+  return .Ok(true)
+}

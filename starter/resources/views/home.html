@@ -1,0 +1,10 @@
+<h1>{{ title }}</h1>
+{% for article in articles %}
+<article class="entry">
+  <h2><a href="/articles/{{ article.slug }}">{{ article.title }}</a></h2>
+  <p class="meta">{{ article.author }}, {{ article.tag }}</p>
+  <p>{{ article.body | truncate(140) }}</p>
+</article>
+{% else %}
+<p>Nothing here yet. Run <code>db:seed</code> for a few examples.</p>
+{% endfor %}

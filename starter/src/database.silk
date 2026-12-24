@@ -1,0 +1,112 @@
+// Tables and example data.
+import std.io
+import std.mem.allocator { AllocRef }
+import std.time
+import laravel {
+  Blueprint, Connection, Error, Migration, QueryBuilder, applyBlueprint, createToken, createTokensTable, timestamp,
+}
+
+fn createUsers(a: AllocRef, conn: &Connection) -> Result<bool, Error> {
+  var t = try Blueprint.new(a, "users")
+  _ = try t.id()
+  _ = try t.string("name")
+  _ = try t.string("email")
+  _ = try t.unique()
+  _ = try t.timestamps()
+  return applyBlueprint(conn, &t)
+}
+
+fn createArticles(a: AllocRef, conn: &Connection) -> Result<bool, Error> {
+  var t = try Blueprint.new(a, "articles")
+  _ = try t.id()
+  _ = try t.foreignId("user_id")
+  _ = try t.constrainedCascade()
+  _ = try t.string("slug")
+  _ = try t.unique()
+  _ = try t.string("title")
+  _ = try t.text("body")
+  _ = try t.string("tag")
+  _ = try t.timestamps()
+  var byTag: [1]str = { "tag" }
+  _ = try t.index(byTag[..])
+  return applyBlueprint(conn, &t)
+}
+
+fn createComments(a: AllocRef, conn: &Connection) -> Result<bool, Error> {
+  var t = try Blueprint.new(a, "comments")
+  _ = try t.id()
+  _ = try t.foreignId("article_id")
+  _ = try t.constrainedCascade()
+  _ = try t.string("author")
+  _ = try t.text("body")
+  _ = try t.timestamps()
+  var byArticle: [1]str = { "article_id" }
+  _ = try t.index(byArticle[..])
+  return applyBlueprint(conn, &t)
+}
+
+/// Runs in this order. Add new ones at the end.
+pub const MIGRATIONS: [4]Migration = {
+  { .name = "0001_create_users", .up = createUsers },
+  { .name = "0002_create_personal_access_tokens", .up = createTokensTable },
+  { .name = "0003_create_articles", .up = createArticles },
+  { .name = "0004_create_comments", .up = createComments },
+}
+
+struct Example {
+  slug: str,
+  title: str,
+  tag: str,
+  body: str,
+}
+
+const EXAMPLES: [3]Example = {
+  {
+    .slug = "a-walk-before-breakfast",
+    .title = "A walk before breakfast",
+    .tag = "life",
+    .body = "The street was quiet and the bakery had just opened. I came home with bread and an idea.",
+  },
+  {
+    .slug = "tea-for-slow-afternoons",
+    .title = "Tea for slow afternoons",
+    .tag = "food",
+    .body = "Warm the pot first. Then forget the clock, because the best cup is the one you wait for.",
+  },
+  {
+    .slug = "notes-on-small-gardens",
+    .title = "Notes on small gardens",
+    .tag = "garden",
+    .body = "A balcony is enough. Start with herbs, put them where you cook, and use them every day.",
+  },
+}
+
+/// `db:seed`. It prints an API token, because only the token's hash is stored.
+pub fn seed(a: AllocRef, conn: &mut Connection) -> Result<bool, Error> {
+  var now = time.unixNowSecs()
+  var at = try timestamp(a, now)
+  var user = try QueryBuilder.table(a, "users")
+  _ = try user.setStr("name", "Ada Moreno")
+  _ = try user.setStr("email", "ada@example.com")
+  _ = try user.setStr("created_at", at.asStr())
+  _ = try user.setStr("updated_at", at.asStr())
+  _ = try user.insert(a, conn)
+  var userId = conn.lastInsertRowId()
+
+  for (var i: usize = 0; i < EXAMPLES[..].len; i++) {
+    var row = try QueryBuilder.table(a, "articles")
+    _ = try row.setI64("user_id", userId)
+    _ = try row.setStr("slug", EXAMPLES[i].slug)
+    _ = try row.setStr("title", EXAMPLES[i].title)
+    _ = try row.setStr("tag", EXAMPLES[i].tag)
+    _ = try row.setStr("body", EXAMPLES[i].body)
+    _ = try row.setStr("created_at", at.asStr())
+    _ = try row.setStr("updated_at", at.asStr())
+    _ = try row.insert(a, conn)
+  }
+
+  var token = try createToken(a, conn, userId, "example", "[\"*\"]", now)
+  io.print("API token for ada@example.com: ")
+  io.println(token.asStr())
+  return .Ok(true)
+}
